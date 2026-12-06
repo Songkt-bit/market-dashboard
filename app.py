@@ -1949,12 +1949,92 @@ def get_stock_flows(code: str, start: str):
     return out, src
 
 
+# ---------------------------------------------------------------------------
+# Page 10 — 단기자금시장 (SOFR 스프레드 · 연준 레포 · 재무부 TGA)
+# ---------------------------------------------------------------------------
+# FRED는 배포 환경에서 막혀 있어(Page 4 주석 참고) 원천을 직접 받습니다.
+#   · SOFR(분위수 포함)·EFFR·FF 목표범위: 뉴욕연준 Markets API
+#   · 연준 레포 낙찰액(상설레포 SRF 포함): 뉴욕연준 Markets API. 이 엔드포인트의 search는
+#     400을 돌려줘서 last/999(약 2년 반, 하루 1~2회 실시)로 받습니다.
+#   · TGA 잔고: 재무부 Fiscal Data의 Daily Treasury Statement
+# IORB는 API에 없어 FF 목표범위 상단 − 10bp로 계산합니다(2021-07 도입 이후 줄곧 이 관계).
+NYFED_API = "https://markets.newyorkfed.org/api"
+FISCAL_DTS_URL = ("https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/"
+                  "accounting/dts/operating_cash_balance")
+FUNDING_START = "2022-01-01"
+IORB_OFFSET = 0.10  # ponytail: 연준이 IORB를 목표범위 상단-10bp에서 바꾸면 이 값만 고치면 됨
+TGA_YE_TARGET_BN = 850  # 재무부 분기 차입계획의 연말 TGA 목표(8,500억 달러)
+
+
+@st.cache_data(ttl=21600, show_spinner="뉴욕연준 단기금리를 불러오는 중입니다...")
+def get_funding_rates():
+    """SOFR·EFFR·목표범위·IORB와 스프레드(bp). 반환: (DataFrame, error)"""
+    end = datetime.date.today().isoformat()
+    raw = {}
+    try:
+        for kind, path in [("SOFR", "secured/sofr"), ("EFFR", "unsecured/effr")]:
+            res = requests.get(f"{NYFED_API}/rates/{path}/search.json",
+                               params={"startDate": FUNDING_START, "endDate": end}, timeout=30)
+            res.raise_for_status()
+            raw[kind] = pd.DataFrame(res.json()["refRates"]).set_index("effectiveDate")
+    except Exception as e:
+        return pd.DataFrame(), f"뉴욕연준 API 오류: {e}"
+    s, f = raw["SOFR"], raw["EFFR"]
+    df = pd.DataFrame({
+        "SOFR": s["percentRate"], "SOFR_p99": s["percentPercentile99"],
+        "EFFR": f["percentRate"], "lo": f["targetRateFrom"], "hi": f["targetRateTo"],
+    }).apply(pd.to_numeric, errors="coerce")
+    df.index = pd.to_datetime(df.index)
+    df = df.sort_index()
+    # SOFR만 발표되고 EFFR이 빠진 날(휴일 차이)은 직전 값으로 메움
+    df[["EFFR", "lo", "hi"]] = df[["EFFR", "lo", "hi"]].ffill()
+    df["IORB"] = df["hi"] - IORB_OFFSET
+    df["SOFR_IORB"] = ((df["SOFR"] - df["IORB"]) * 100).round(1)
+    df["SOFR_EFFR"] = ((df["SOFR"] - df["EFFR"]) * 100).round(1)
+    df["P99_IORB"] = ((df["SOFR_p99"] - df["IORB"]) * 100).round(1)
+    return df.dropna(subset=["SOFR", "IORB"]), None
+
+
+@st.cache_data(ttl=21600, show_spinner="연준 레포 낙찰액을 불러오는 중입니다...")
+def get_fed_repo_usage():
+    """일별 연준 레포 낙찰 합계($bn). 반환: (Series, error)"""
+    try:
+        res = requests.get(f"{NYFED_API}/rp/repo/all/results/last/999.json", timeout=60)
+        res.raise_for_status()
+        ops = pd.DataFrame(res.json()["repo"]["operations"])
+    except Exception as e:
+        return pd.Series(dtype=float), f"뉴욕연준 API 오류: {e}"
+    ops["operationDate"] = pd.to_datetime(ops["operationDate"])
+    daily = ops.groupby("operationDate")["totalAmtAccepted"].sum() / 1e9
+    return daily.sort_index(), None
+
+
+@st.cache_data(ttl=21600, show_spinner="재무부 TGA 잔고를 불러오는 중입니다...")
+def get_tga_balance():
+    """TGA 마감 잔고($bn). 반환: (Series, error)"""
+    params = {
+        "filter": ("account_type:eq:Treasury General Account (TGA) Closing Balance,"
+                   f"record_date:gte:{FUNDING_START}"),
+        "fields": "record_date,open_today_bal", "page[size]": 10000,
+    }
+    try:
+        res = requests.get(FISCAL_DTS_URL, params=params, timeout=60)
+        res.raise_for_status()
+        df = pd.DataFrame(res.json()["data"])
+    except Exception as e:
+        return pd.Series(dtype=float), f"재무부 Fiscal Data 오류: {e}"
+    # DTS는 'Closing Balance' 행의 값을 open_today_bal 칸에 싣습니다(close_today_bal은 null). 단위 백만 달러.
+    s = pd.Series(pd.to_numeric(df["open_today_bal"], errors="coerce").values / 1000,
+                  index=pd.to_datetime(df["record_date"]))
+    return s.sort_index().dropna(), None
+
+
 # 4. 탭 화면 구성
-tab_home, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab11, tab12, tab13, tab15, tab16 = st.tabs([
+tab_home, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12, tab13, tab15, tab16 = st.tabs([
     "🏠 Home", "📈 Page 1: 주가지수", "💱 Page 2: 환율 & 원자재",
     "Page 3: 상관관계", "Page 4: 미국 국채", "📊 Page 5: 반도체(D램)",
     "📉 Page 6: 삼성전자 괴리율", "🚢 Page 7: 한국 수출데이터",
-    "🏦 Page 8: ECOS 매크로 지표", "⚠️ Page 9: 리스크 관리", "🏆 Page 11: 종목·수급",
+    "🏦 Page 8: ECOS 매크로 지표", "⚠️ Page 9: 리스크 관리", "💧 Page 10: 단기자금시장", "🏆 Page 11: 종목·수급",
     "🏛️ Page 12: 미국 국채 입찰", "🌏 Page 13: 외국인 증권투자",
     "🛡️ Page 15: 환헤지 타당성", "📰 Page 16: 뉴스 검색"
 ])
@@ -2448,6 +2528,135 @@ with tab4:
             "'시장 대비'는 순포지션 ÷ 전체 미결제약정. 매주 화요일 기준, 금요일 공표(2006-06~현재). "
             "헤지펀드의 대규모 순매도는 상당 부분 현물 국채 매수와 짝을 이루는 베이시스 트레이드로 해석됩니다."
         )
+
+# ==========================================
+# [Page 10] 단기자금시장 — SOFR 스프레드 · 연준 레포 · TGA
+# ==========================================
+with tab10:
+    st.subheader("단기자금시장 — 지급준비금이 빠듯해지는지 보는 화면")
+    st.caption(
+        "레포 금리(SOFR)가 지준부리(IORB) 위로 올라가고 연준 레포 창구 이용이 늘면, 은행 지급준비금이 "
+        "부족해지고 있다는 경색 신호입니다. 재무부 TGA에 현금이 쌓이면 지준이 빠지고, 재정지출로 풀리면 "
+        "지준이 늘어납니다. 유동성에 민감한 고밸류 증시일수록 이 흐름에 크게 반응합니다."
+    )
+    FUND_PERIODS = {"3개월": pd.DateOffset(months=3), "6개월": pd.DateOffset(months=6),
+                    "1년": pd.DateOffset(years=1), "2년": pd.DateOffset(years=2), "전체": None}
+    fund_period = st.radio("조회 기간을 선택하세요:", list(FUND_PERIODS), index=2,
+                           horizontal=True, key="fund_period")
+
+    def _fund_win(obj):
+        offset = FUND_PERIODS[fund_period]
+        if offset is None or obj.empty:
+            return obj
+        return obj[obj.index >= pd.Timestamp.today().normalize() - offset]
+
+    rates, rates_err = get_funding_rates()
+    repo, repo_err = get_fed_repo_usage()
+    tga, tga_err = get_tga_balance()
+    FUND_RED, FUND_GRAY = "#e03131", "rgba(128,128,128,.55)"
+
+    # 요약 카드: 값 + 한 줄 맥락. 경색 신호(SOFR가 IORB 위)만 빨간 테두리로 강조.
+    cards = []
+    if not rates.empty:
+        lr, ld = rates.iloc[-1], rates.index[-1]
+        avg20 = rates["SOFR_IORB"].tail(20).mean()
+        cards.append(("SOFR − IORB", f"{lr['SOFR_IORB']:+.0f}bp",
+                      f"20영업일 평균 {avg20:+.1f}bp · {ld:%m-%d}",
+                      FUND_RED if lr["SOFR_IORB"] > 0 else FUND_GRAY))
+        cards.append(("SOFR − EFFR", f"{lr['SOFR_EFFR']:+.0f}bp",
+                      f"SOFR {lr['SOFR']:.2f}% · EFFR {lr['EFFR']:.2f}%", FUND_GRAY))
+        cards.append(("SOFR 99분위 − IORB", f"{lr['P99_IORB']:+.0f}bp", "레포 시장 상단 꼬리",
+                      FUND_RED if lr["P99_IORB"] > 0 else FUND_GRAY))
+    if not repo.empty:
+        r30 = repo[repo.index >= repo.index[-1] - pd.Timedelta(days=30)]
+        cards.append(("연준 레포 낙찰", f"${repo.iloc[-1]:,.1f}bn",
+                      f"최근 30일 최대 ${r30.max():,.1f}bn ({r30.idxmax():%m-%d})", FUND_GRAY))
+    if not tga.empty:
+        cards.append(("TGA 잔고", f"${tga.iloc[-1]:,.0f}bn",
+                      f"연말 목표 ${TGA_YE_TARGET_BN}bn 대비 {tga.iloc[-1] - TGA_YE_TARGET_BN:+,.0f}bn · {tga.index[-1]:%m-%d}",
+                      FUND_GRAY))
+    if cards:
+        for col, (label, value, sub, border) in zip(st.columns(len(cards)), cards):
+            col.markdown(
+                f'<div style="border:1px solid rgba(128,128,128,.35);border-left:6px solid {border};'
+                f'border-radius:10px;padding:10px 12px;">'
+                f'<div style="font-size:13px;opacity:.75;">{label}</div>'
+                f'<div style="font-size:22px;font-weight:700;">{value}</div>'
+                f'<div style="font-size:11px;opacity:.7;margin-top:2px;">{sub}</div></div>',
+                unsafe_allow_html=True)
+
+    col_f1, col_f2 = st.columns(2)
+    with col_f1:
+        if rates.empty:
+            st.warning(f"단기금리를 불러오지 못했습니다 — {rates_err}")
+        else:
+            w = _fund_win(rates)
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=w.index, y=w["P99_IORB"], name="SOFR 99분위 − IORB",
+                                     line=dict(color="rgba(224,49,49,0.35)", width=1, dash="dot")))
+            fig.add_trace(go.Scatter(x=w.index, y=w["SOFR_IORB"], name="SOFR − IORB",
+                                     line=dict(color=FUND_RED, width=2)))
+            fig.add_trace(go.Scatter(x=w.index, y=w["SOFR_EFFR"], name="SOFR − EFFR",
+                                     line=dict(color="#1c7ed6", width=1.5)))
+            fig.add_hline(y=0, line_dash="dot", line_color="rgba(120,120,120,0.7)", line_width=1)
+            apply_title_and_legend(fig, f"<b>레포 금리 스프레드</b> (SOFR − IORB {w['SOFR_IORB'].iloc[-1]:+.0f}bp)",
+                                   height=400, title_size=13)
+            fig.update_yaxes(title_text="bp")
+            fig.update_traces(hovertemplate="%{x|%Y-%m-%d} %{y:+.0f}bp")
+            st.plotly_chart(fig, use_container_width=True, config={'scrollZoom': False})
+            st.caption("0 위로 올라갈수록 은행이 지준부리보다 비싼 값에 레포 자금을 빌린다는 뜻 → 지준 부족. "
+                       "월말·분기말에 튀는 것은 계절성이므로, 월중에도 0 위에 머무는지가 관건입니다.")
+
+    with col_f2:
+        if not rates.empty:
+            w = _fund_win(rates)
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=w.index, y=w["lo"], line=dict(width=0, shape="hv"),
+                                     hoverinfo="skip", showlegend=False))
+            fig.add_trace(go.Scatter(x=w.index, y=w["hi"], name="FF 목표범위", line=dict(width=0, shape="hv"),
+                                     fill="tonexty", fillcolor="rgba(128,128,128,0.18)", hoverinfo="skip"))
+            fig.add_trace(go.Scatter(x=w.index, y=w["IORB"], name="IORB",
+                                     line=dict(color="#495057", width=1.5, dash="dash", shape="hv")))
+            fig.add_trace(go.Scatter(x=w.index, y=w["EFFR"], name="EFFR", line=dict(color="#1c7ed6", width=1.5)))
+            fig.add_trace(go.Scatter(x=w.index, y=w["SOFR"], name="SOFR", line=dict(color=FUND_RED, width=1.5)))
+            apply_title_and_legend(fig, f"<b>정책금리 범위와 단기금리</b> (목표 {w['lo'].iloc[-1]:.2f}~{w['hi'].iloc[-1]:.2f}%)",
+                                   height=400, title_size=13)
+            fig.update_yaxes(title_text="%")
+            st.plotly_chart(fig, use_container_width=True, config={'scrollZoom': False})
+            st.caption(f"IORB는 목표범위 상단 − {IORB_OFFSET * 100:.0f}bp로 계산(뉴욕연준 API에 없음).")
+
+    col_f3, col_f4 = st.columns(2)
+    with col_f3:
+        if repo.empty:
+            st.warning(f"연준 레포 낙찰액을 불러오지 못했습니다 — {repo_err}")
+        else:
+            w = _fund_win(repo)
+            fig = go.Figure(go.Bar(x=w.index, y=w.values, name="낙찰액", marker_color="#f08c00",
+                                   hovertemplate="%{x|%Y-%m-%d} $%{y:,.1f}bn<extra></extra>"))
+            apply_title_and_legend(fig, f"<b>연준 레포 창구 차입</b> (최근 ${repo.iloc[-1]:,.1f}bn, {repo.index[-1]:%m-%d})",
+                                   height=360, title_size=13)
+            fig.update_yaxes(title_text="$bn")
+            st.plotly_chart(fig, use_container_width=True, config={'scrollZoom': False})
+            st.caption(f"상설레포(SRF) 포함 일별 낙찰 합계. 조회 가능 범위: {repo.index[0]:%Y-%m-%d}~ "
+                       "(API가 최근 999회 운영분만 제공).")
+
+    with col_f4:
+        if tga.empty:
+            st.warning(f"TGA 잔고를 불러오지 못했습니다 — {tga_err}")
+        else:
+            w = _fund_win(tga)
+            fig = go.Figure(go.Scatter(x=w.index, y=w.values, name="TGA", line=dict(color="#2f9e44", width=2),
+                                       hovertemplate="%{x|%Y-%m-%d} $%{y:,.0f}bn<extra></extra>"))
+            fig.add_hline(y=TGA_YE_TARGET_BN, line_dash="dash", line_color="rgba(120,120,120,0.8)",
+                          annotation_text=f"연말 목표 ${TGA_YE_TARGET_BN}bn", annotation_position="bottom left")
+            apply_title_and_legend(fig, f"<b>재무부 TGA 잔고</b> (${tga.iloc[-1]:,.0f}bn, {tga.index[-1]:%m-%d})",
+                                   height=360, title_size=13)
+            fig.update_yaxes(title_text="$bn")
+            st.plotly_chart(fig, use_container_width=True, config={'scrollZoom': False})
+            st.caption("목표보다 많은 현금은 재정지출로 풀리며 지준 감소 압력을 덜어줄 수 있지만, 효과는 일시적입니다.")
+
+    st.caption("출처: 뉴욕연준 Markets API(SOFR·EFFR·목표범위·레포 운영), 미 재무부 Fiscal Data "
+               "Daily Treasury Statement(TGA). 6시간마다 새로 받습니다.")
 
 # ==========================================
 # [Page 5] 반도체(D램) 가격 추이
