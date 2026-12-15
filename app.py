@@ -730,6 +730,80 @@ def get_dram_spot_history():
     return pd.DataFrame(cols).sort_index(), None
 
 
+# ---------------------------------------------------------------------------
+# Page 5 — 반도체(SOX) vs 은광주 선행 관계 ("Ready for Lift-Off?")
+# ---------------------------------------------------------------------------
+# Morgan Stanley 리서치 Exhibit 15: 은광주 지수(Solactive Global Silver Miners, SOLGLOSI)를
+# 4개월 앞으로 밀어서 그리면 필라델피아 반도체지수(SOX)와 거의 겹친다 → 은광주가 반도체를
+# 약 4개월 선행한다는 주장. SOLGLOSI 자체는 yfinance에 없어서, 이 지수를 그대로 추종하는
+# Global X Silver Miners ETF(SIL, 2010-04 상장)를 대신 씁니다(추종 오차는 수수료 수준).
+# 이 관계가 계속 유지되는지 추적하려고 (1) 선행 개월수별 상관계수 스캔, (2) 선택한 선행
+# 개월수의 롤링 상관계수를 함께 계산합니다. 수준(level) 상관은 둘 다 추세가 있으면 저절로
+# 높게 나오므로, 판단은 '13주 등락률' 상관을 기준으로 봅니다.
+SEMI_SILVER_TICKERS = {"SOX": "^SOX", "SIL": "SIL"}
+SEMI_SILVER_CHG_WEEKS = 13     # 등락률 상관에 쓰는 구간(≈3개월)
+SEMI_SILVER_ROLL_WEEKS = 52    # 롤링 상관 창(1년)
+
+
+@st.cache_data(ttl=3600)
+def get_semis_silver_data():
+    """^SOX와 SIL의 일별 종가(2010~). 반환: (DataFrame[SOX, SIL], 오류 메시지 또는 None)"""
+    try:
+        raw = yf.download(list(SEMI_SILVER_TICKERS.values()), start="2010-01-01", progress=False)
+    except Exception as e:
+        return pd.DataFrame(), f"{type(e).__name__}: {e}"
+    if raw is None or raw.empty:
+        return pd.DataFrame(), "야후 파이낸스에서 ^SOX / SIL 시세를 받지 못했습니다."
+    close = raw["Close"]
+    if isinstance(close, pd.Series):
+        close = close.to_frame()
+    out = {name: close[t] for name, t in SEMI_SILVER_TICKERS.items() if t in close.columns}
+    missing = [n for n in SEMI_SILVER_TICKERS if n not in out or out[n].dropna().empty]
+    if missing:
+        return pd.DataFrame(), f"{', '.join(missing)} 시세가 비어 있습니다."
+    df = pd.DataFrame(out).dropna(how="all")
+    df.index = pd.to_datetime(df.index).tz_localize(None)
+    return df, None
+
+
+def shift_forward_months(s, months):
+    """시계열을 날짜축에서 N개월 '앞으로' 민 사본(값은 그대로, 날짜만 +N개월)."""
+    s = s.dropna()
+    if months == 0:
+        return s.copy()
+    shifted = s.copy()
+    shifted.index = s.index + pd.DateOffset(months=months)
+    return shifted
+
+
+def semis_silver_lead_scan(df_daily, start, max_months=9,
+                           chg_weeks=SEMI_SILVER_CHG_WEEKS, roll_weeks=SEMI_SILVER_ROLL_WEEKS):
+    """주간 종가 기준으로 '은광주를 k개월 앞으로 민 것'과 SOX의 상관을 k=0..max_months 로 스캔.
+    shift/등락률은 전체 이력으로 계산한 뒤 start 이후만 잘라 상관을 냄(구간 앞쪽이 비지 않게).
+    반환: (scan DataFrame[lead_m, chg, lvl], 주간 DataFrame[SOX, SIL], 등락률 DataFrame)"""
+    w = df_daily[["SOX", "SIL"]].resample("W-FRI").last().dropna()
+    chg = w.pct_change(chg_weeks)
+    start = pd.Timestamp(start)
+    rows = []
+    for m in range(0, max_months + 1):
+        k = round(m * 52 / 12)
+        sil_chg_k = chg["SIL"].shift(k)
+        sil_lvl_k = w["SIL"].shift(k)
+        mask = chg.index >= start
+        rows.append({
+            "lead_m": m,
+            "chg": chg["SOX"][mask].corr(sil_chg_k[mask]),
+            "lvl": w["SOX"][mask].corr(sil_lvl_k[mask]),
+        })
+    return pd.DataFrame(rows), w, chg
+
+
+def semis_silver_rolling_corr(chg, lead_months, roll_weeks=SEMI_SILVER_ROLL_WEEKS):
+    """선택한 선행 개월수에서 SOX 13주 등락률 vs (k주 전) 은광주 13주 등락률의 롤링 상관."""
+    k = round(lead_months * 52 / 12)
+    return chg["SOX"].rolling(roll_weeks, min_periods=roll_weeks // 2).corr(chg["SIL"].shift(k))
+
+
 @st.cache_data(ttl=3600)
 def get_samsung_disparity_data(start_date_str):
     df = yf.download(["005930.KS", "005935.KS"], start=start_date_str, progress=False)
@@ -2831,6 +2905,177 @@ with tab5:
                     "CSV로 다운로드", df_hist.round(4).to_csv().encode("utf-8"),
                     file_name="dram_price_history.csv", mime="text/csv",
                 )
+
+    # -----------------------------------------------------------------------
+    # 반도체(SOX) vs 은광주(SIL) — 은광주를 N개월 앞으로 밀어 겹쳐 보는 선행 추적
+    # -----------------------------------------------------------------------
+    with st.expander("🥈 반도체(SOX) vs 은광주 — 은광주가 반도체를 4개월 선행? (Morgan Stanley 'Ready for Lift-Off?')",
+                     expanded=True):
+        df_ss, ss_err = get_semis_silver_data()
+        if df_ss.empty:
+            st.warning(f"SOX / 은광주 시세를 불러오지 못했습니다 — {ss_err}")
+        else:
+            st.caption(
+                "Morgan Stanley 리서치(Exhibit 15)는 은광주 지수(Solactive Global Silver Miners, SOLGLOSI)를 "
+                "**4개월 앞으로 밀어 그리면** 필라델피아 반도체지수(SOX)와 거의 겹친다며, 은광주가 반도체를 "
+                "약 4개월 선행한다고 봤습니다. SOLGLOSI는 야후에 없어 이 지수를 추종하는 **SIL(Global X Silver "
+                "Miners ETF)** 로 대신합니다. 금색선은 실제 날짜보다 N개월 뒤에 찍히므로, **오늘 이후로 뻗어 나간 "
+                "금색 구간이 '관계가 유지된다면' SOX의 향후 N개월 경로**를 시사합니다."
+            )
+
+            ss_c1, ss_c2, ss_c3 = st.columns([4, 3, 1.4])
+            with ss_c1:
+                period_ss = st.radio("조회 기간", ["1년", "2년", "3년", "5년", "10년", "전체"],
+                                     index=2, horizontal=True, key="ss_period")
+            with ss_c2:
+                lead_ss = st.slider("은광주 선행 개월수 (앞으로 밀기)", 0, 9, 4, key="ss_lead")
+            with ss_c3:
+                log_ss = st.checkbox("로그축", value=False, key="ss_log")
+
+            latest_ss = df_ss.dropna().index.max()
+            _years_ss = {"1년": 1, "2년": 2, "3년": 3, "5년": 5, "10년": 10}.get(period_ss)
+            start_ss = (latest_ss - pd.DateOffset(years=_years_ss)) if _years_ss else df_ss.index.min()
+            end_ss = latest_ss + pd.DateOffset(months=lead_ss)
+
+            sox_s = df_ss["SOX"].dropna()
+            sil_s = df_ss["SIL"].dropna()
+            sil_shift = shift_forward_months(sil_s, lead_ss)
+            sox_win = sox_s[sox_s.index >= start_ss]
+            sil_shift_win = sil_shift[(sil_shift.index >= start_ss) & (sil_shift.index <= end_ss)]
+            sil_raw_win = sil_s[sil_s.index >= start_ss]
+
+            scan_ss, _w_ss, chg_ss = semis_silver_lead_scan(df_ss, start_ss)
+            roll_ss = semis_silver_rolling_corr(chg_ss, lead_ss)
+            roll_ss_win = roll_ss[roll_ss.index >= start_ss].dropna()
+            best_row = scan_ss.loc[scan_ss["chg"].idxmax()] if scan_ss["chg"].notna().any() else None
+            cur_row = scan_ss[scan_ss["lead_m"] == lead_ss].iloc[0]
+
+            def _chg_since(s, months):
+                target = s.index.max() - pd.DateOffset(months=months)
+                prior = s[s.index <= target]
+                return (float(s.iloc[-1]) / float(prior.iloc[-1]) - 1) * 100 if not prior.empty else None
+
+            # 금색선의 '오늘 이후' 구간 = 은광주의 최근 N개월 실제 경로. 시작점(오늘 시점의 값) 대비로 본다.
+            fut = sil_shift[sil_shift.index > latest_ss]
+            base_now = sil_shift[sil_shift.index <= latest_ss]
+            fut_info = None
+            if lead_ss > 0 and not fut.empty and not base_now.empty:
+                b = float(base_now.iloc[-1])
+                fut_info = {
+                    "end": (float(fut.iloc[-1]) / b - 1) * 100,
+                    "hi_d": fut.idxmax(), "hi": (float(fut.max()) / b - 1) * 100,
+                    "lo_d": fut.idxmin(), "lo": (float(fut.min()) / b - 1) * 100,
+                }
+
+            # ── 지표 카드 ─────────────────────────────────────────────
+            m1, m2, m3, m4 = st.columns(4)
+            sox_1m, sil_1m = _chg_since(sox_s, 1), _chg_since(sil_s, 1)
+            m1.metric(f"SOX ({sox_s.index.max():%Y-%m-%d})", f"{sox_s.iloc[-1]:,.1f}",
+                      f"{sox_1m:+.1f}% (1개월)" if sox_1m is not None else None, delta_color="off")
+            m2.metric(f"은광주 SIL ({sil_s.index.max():%Y-%m-%d})", f"${sil_s.iloc[-1]:,.2f}",
+                      f"{sil_1m:+.1f}% (1개월)" if sil_1m is not None else None, delta_color="off")
+            if fut_info is not None:
+                _dir = "상승" if fut_info["end"] > 0 else "하락"
+                m3.metric(f"선행 신호: SOX 향후 {lead_ss}개월", f"{_dir} 시사",
+                          f"{fut_info['end']:+.1f}% (고점 {fut_info['hi']:+.1f} / 저점 {fut_info['lo']:+.1f})",
+                          delta_color="off",
+                          help="은광주의 최근 N개월 등락률 = 앞으로 민 금색선이 오늘부터 끝까지 움직이는 폭. "
+                               "관계가 유지된다는 가정 하의 방향 신호일 뿐, 예측치가 아닙니다.")
+            else:
+                m3.metric("선행 신호", "—", "선행 개월수를 1 이상으로", delta_color="off")
+            _roll_now = roll_ss.dropna()
+            m4.metric(f"관계 유효성 ({lead_ss}개월 선행)",
+                      f"{_roll_now.iloc[-1]:+.2f}" if not _roll_now.empty else "—",
+                      (f"{cur_row['chg']:+.2f} 기간 전체 · 최적 {int(best_row['lead_m'])}개월"
+                       if best_row is not None and pd.notna(cur_row["chg"]) else None),
+                      delta_color="off",
+                      help=f"큰 숫자 = 최근 {SEMI_SILVER_ROLL_WEEKS}주 롤링 상관, 아래 = 선택 기간 전체 상관과 "
+                           f"그 기간에서 상관이 가장 높은 선행 개월수. 모두 {SEMI_SILVER_CHG_WEEKS}주 등락률 기준.")
+
+            # ── 메인 차트: SOX(왼쪽) vs N개월 앞으로 민 은광주(오른쪽) ─────────────
+            SOX_C, SIL_C = "#1f4e9c", "#d4a106"
+            fig_ss = make_subplots(specs=[[{"secondary_y": True}]])
+            fig_ss.add_trace(go.Scatter(
+                x=sox_win.index, y=sox_win.values, name="반도체 (SOX, 왼쪽)", mode="lines",
+                line=dict(color=SOX_C, width=2),
+            ), secondary_y=False)
+            fig_ss.add_trace(go.Scatter(
+                x=sil_shift_win.index, y=sil_shift_win.values,
+                name=f"은광주 SIL, {lead_ss}개월 앞으로 (오른쪽)" if lead_ss else "은광주 SIL (오른쪽)",
+                mode="lines", line=dict(color=SIL_C, width=2),
+                customdata=(sil_shift_win.index - pd.DateOffset(months=lead_ss)).strftime("%Y-%m-%d"),
+                hovertemplate="표시일 %{x|%Y-%m-%d}<br>실제일 %{customdata}<br>SIL $%{y:,.2f}<extra></extra>",
+            ), secondary_y=True)
+            if lead_ss:
+                fig_ss.add_trace(go.Scatter(
+                    x=sil_raw_win.index, y=sil_raw_win.values, name="은광주 SIL (실제 날짜)",
+                    mode="lines", line=dict(color=SIL_C, width=1, dash="dot"), opacity=0.45,
+                    visible="legendonly",
+                ), secondary_y=True)
+                fig_ss.add_vrect(x0=latest_ss, x1=end_ss, fillcolor=SIL_C, opacity=0.08, line_width=0)
+                fig_ss.add_annotation(
+                    x=latest_ss + (end_ss - latest_ss) / 2, y=0.01, yref="paper", yanchor="bottom",
+                    text=f"선행 구간<br>(SOX 향후 {lead_ss}개월)", showarrow=False,
+                    font=dict(size=11, color=SIL_C),
+                )
+            # add_vline(annotation_text=...)은 날짜축에서 오류가 나는 plotly 버전이 있어 선만 긋는다
+            fig_ss.add_vline(x=latest_ss, line_dash="dot", line_color="gray", opacity=0.7)
+            apply_title_and_legend(
+                fig_ss, f"<b>반도체(SOX) vs 은광주(SIL) — 은광주 {lead_ss}개월 선행 오버레이</b>", height=520)
+            fig_ss.update_xaxes(range=[start_ss, end_ss])
+            fig_ss.update_yaxes(title_text="SOX", type="log" if log_ss else "linear",
+                                color=SOX_C, secondary_y=False)
+            fig_ss.update_yaxes(title_text="SIL ($)", type="log" if log_ss else "linear",
+                                color=SIL_C, showgrid=False, secondary_y=True)
+            st.plotly_chart(fig_ss, use_container_width=True, config={'scrollZoom': False})
+
+            if fut_info is not None:
+                st.caption(
+                    f"금색선의 오늘 이후 구간(= 은광주의 최근 {lead_ss}개월 실제 움직임)을 SOX에 대입하면: "
+                    f"고점 {fut_info['hi_d']:%Y-%m-%d} 부근({fut_info['hi']:+.1f}%), "
+                    f"저점 {fut_info['lo_d']:%Y-%m-%d} 부근({fut_info['lo']:+.1f}%), "
+                    f"{end_ss:%Y-%m-%d}까지 {fut_info['end']:+.1f}%. "
+                    "※ 두 지수의 변동성이 달라 '방향과 시점'만 참고하세요."
+                )
+
+            # ── 관계 추적: 선행 개월수 스캔 + 롤링 상관 ─────────────────────
+            col_scan, col_roll = st.columns(2)
+            with col_scan:
+                fig_scan = go.Figure()
+                fig_scan.add_trace(go.Bar(
+                    x=scan_ss["lead_m"], y=scan_ss["chg"], name=f"{SEMI_SILVER_CHG_WEEKS}주 등락률 상관",
+                    marker_color=[SIL_C if m == lead_ss else "rgba(212,161,6,0.35)" for m in scan_ss["lead_m"]],
+                    hovertemplate="선행 %{x}개월<br>상관 %{y:+.2f}<extra></extra>",
+                ))
+                fig_scan.add_trace(go.Scatter(
+                    x=scan_ss["lead_m"], y=scan_ss["lvl"], name="수준(level) 상관", mode="lines+markers",
+                    line=dict(color=SOX_C, width=1.5, dash="dot"),
+                    hovertemplate="선행 %{x}개월<br>수준 상관 %{y:+.2f}<extra></extra>",
+                ))
+                fig_scan.add_hline(y=0, line_color="gray", opacity=0.5)
+                apply_title_and_legend(fig_scan, f"<b>선행 개월수별 상관 ({period_ss})</b>", height=380)
+                fig_scan.update_xaxes(title_text="은광주를 앞으로 민 개월수", dtick=1)
+                fig_scan.update_yaxes(range=[-1, 1], title_text="상관계수")
+                st.plotly_chart(fig_scan, use_container_width=True, config={'scrollZoom': False})
+            with col_roll:
+                fig_roll = go.Figure()
+                if not roll_ss_win.empty:
+                    fig_roll.add_trace(go.Scatter(
+                        x=roll_ss_win.index, y=roll_ss_win.values, mode="lines",
+                        name=f"롤링 {SEMI_SILVER_ROLL_WEEKS}주 상관 (선행 {lead_ss}개월)",
+                        line=dict(color=SIL_C, width=2), fill="tozeroy", fillcolor="rgba(212,161,6,0.12)",
+                    ))
+                fig_roll.add_hline(y=0, line_color="gray", opacity=0.5)
+                fig_roll.add_hline(y=0.5, line_dash="dot", line_color=SOX_C, opacity=0.5)
+                apply_title_and_legend(fig_roll, "<b>관계가 아직 유효한가? — 롤링 상관</b>", height=380)
+                fig_roll.update_yaxes(range=[-1, 1], title_text="상관계수")
+                st.plotly_chart(fig_roll, use_container_width=True, config={'scrollZoom': False})
+            st.caption(
+                f"상관은 주간 종가의 {SEMI_SILVER_CHG_WEEKS}주(≈3개월) 등락률로 계산합니다. 막대가 가장 높은 개월수가 "
+                "그 기간의 '실제 선행 시차'이고, 롤링 상관이 0.5(파란 점선) 위에 머무르면 선행 관계가 아직 살아 있다고 "
+                "볼 수 있습니다. 수준(level) 상관은 두 지수가 함께 오르기만 해도 높게 나오므로 참고용입니다. "
+                "출처: Yahoo Finance(^SOX, SIL), 아이디어: Morgan Stanley Research."
+            )
 
 # ==========================================
 # [Page 6] 삼성전자 주가 & 괴리율 통합 차트 (음영 오버레이 완벽 복원)
