@@ -5700,7 +5700,8 @@ with tab17:
                     figb.add_vline(x=-cmp_drop, line_dash="dot", line_color=BM_PEAK_C)
                     apply_title_and_legend(figb, "<b>지금 얼마나 빠져 있나</b>", height=460)
                     figb.update_layout(barmode="group")
-                    figb.update_xaxes(ticksuffix="%")
+                    _xmin = float(pd.concat([ok["누적 고점 대비"], ok["진행 회차 MDD"]]).min())
+                    figb.update_xaxes(ticksuffix="%", range=[min(_xmin, -cmp_drop) * 1.22, 2])  # 막대 밖 라벨 여유
                     figb.update_yaxes(autorange="reversed")
                     st.plotly_chart(figb, use_container_width=True, config={'scrollZoom': False})
                 with gc2:
@@ -5737,13 +5738,20 @@ with tab17:
             info = []
             for nm, tk in BEAR_ASSETS.items():
                 s_, fetched_, err_ = get_bear_price(tk)
+                _chg = s_.pct_change() if not s_.empty else pd.Series(dtype=float)
+                _big = _chg[_chg.abs() >= 0.25]
                 info.append({"시장": nm, "티커": tk,
                              "시작일": s_.index[0].date() if not s_.empty else None,
                              "마지막일": s_.index[-1].date() if not s_.empty else None,
                              "거래일 수": len(s_), "최근 종가": float(s_.iloc[-1]) if not s_.empty else None,
+                             "하루 ±25% 이상": ", ".join(f"{d:%Y-%m-%d}({v * 100:+.0f}%)" for d, v in _big.items()) or "없음",
                              "받은 시각": fetched_, "오류": err_ or ""})
-            st.dataframe(pd.DataFrame(info).style.format({"최근 종가": "{:,.2f}", "거래일 수": "{:,.0f}"}, na_rep="—"),
+            st.dataframe(_bm_style_table(pd.DataFrame(info), fmt={"최근 종가": "{:,.2f}", "거래일 수": "{:,.0f}"}),
                          use_container_width=True, hide_index=True)
+            st.caption("'하루 ±25% 이상'은 데이터 점검용입니다. 다음 날 바로 되돌아가지 않고 지수·종목이 함께 움직였다면 실제 "
+                       "급변(예: 2026-07-31 KOSPI +17.9% · 삼성전자 +26.8% · SK하이닉스 +30%)이고, 하루만 튀었다 돌아오면 "
+                       "야후 데이터 오류일 수 있습니다. SK하이닉스 2000~2001년 구간은 감자 등 자본 변동이 반영된 값이라 "
+                       "그 시기 회차는 참고만 하세요.")
         dl_name = st.selectbox("내려받을 시장", list(BEAR_ASSETS), index=list(BEAR_ASSETS).index("SOX"), key="bm_dl")
         dl_s, _, dl_err = get_bear_price(BEAR_ASSETS[dl_name])
         if dl_s.empty:
