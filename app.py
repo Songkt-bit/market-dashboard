@@ -13,6 +13,7 @@ import os
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
+import bear_market as bm   # Page 17 하락장 비교 엔진(순수 pandas)
 
 # ---------------------------------------------------------------------------
 # KRX 로그인 자격증명 주입 — 반드시 pykrx 임포트 "앞"에 있어야 합니다
@@ -2103,14 +2104,90 @@ def get_tga_balance():
     return s.sort_index().dropna(), None
 
 
+# ---------------------------------------------------------------------------
+# Page 17 — 하락장 비교 (고점 → 저점 → 회복 사이클)
+# ---------------------------------------------------------------------------
+# 회차 탐지 규칙과 표의 정의는 bear_market.py 맨 위 설명 참고. 여기서는 시세만 받습니다.
+# 종가는 auto_adjust=False의 'Close'(액면분할은 반영, 배당은 미반영)라 지수·종목 모두
+# 차트에서 흔히 보는 가격과 같습니다.
+BEAR_ASSETS = {
+    "KOSPI": "^KS11", "KOSDAQ": "^KQ11", "삼성전자": "005930.KS", "SK하이닉스": "000660.KS",
+    "S&P 500": "^GSPC", "NASDAQ": "^IXIC", "NASDAQ100": "^NDX", "SOX": "^SOX",
+}
+BEAR_KR = ["KOSPI", "KOSDAQ", "삼성전자", "SK하이닉스"]
+BEAR_PERIODS = {"전체": None, "50년": 50, "40년": 40, "30년": 30, "25년": 25,
+                "20년": 20, "10년": 10, "5년": 5, "1년": 1}
+BM_PRICE_C, BM_PEAK_C, BM_TROUGH_C = "#1b2a41", "#e03131", "#0f9d7a"
+BM_DD_C, BM_REF_C = "#1f5f8b", "#e03131"
+BM_EP_COLORS = ["#4e79a7", "#a0785a", "#2a9d8f", "#9c6ade", "#e8a33d", "#59a14f", "#b07aa1",
+                "#76b7b2", "#d37295", "#8c8c3a", "#3d5a80", "#c06c84", "#6a994e", "#bc6c25"]
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_bear_price(ticker):
+    """야후 전체 기간 일별 종가. 반환: (Series, 받은 시각 문자열, 오류 메시지 또는 None)"""
+    try:
+        raw = yf.download(ticker, period="max", progress=False, auto_adjust=False)
+    except Exception as e:
+        return pd.Series(dtype=float), "", f"{type(e).__name__}: {e}"
+    if raw is None or raw.empty or "Close" not in raw:
+        return pd.Series(dtype=float), "", f"{ticker} 시세를 받지 못했습니다(티커 확인)."
+    c = raw["Close"]
+    if isinstance(c, pd.DataFrame):
+        c = c.iloc[:, 0]
+    c = pd.to_numeric(c, errors="coerce").dropna()
+    c = c[c > 0]
+    c.index = pd.to_datetime(c.index)
+    if c.index.tz is not None:
+        c.index = c.index.tz_localize(None)
+    c = c[~c.index.duplicated(keep="last")].sort_index()
+    c.name = ticker
+    if len(c) < 30:
+        return pd.Series(dtype=float), "", f"{ticker} 시세가 너무 짧습니다({len(c)}일)."
+    return c, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), None
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def get_bear_episodes(ticker, drop_pct, rebound_pct):
+    s, _, _ = get_bear_price(ticker)
+    return bm.detect_episodes(s, drop_pct / 100, rebound_pct / 100) if not s.empty else []
+
+
+def bear_current_state(s, eps, drop_pct, rebound_pct):
+    """오늘이 어떤 국면인지: 진행 중 회차(저점 잠정) / 저점 확정 후 회복 중 / 상승 국면."""
+    last_d, last_v = s.index[-1], float(s.iloc[-1])
+    ath = float(s.max())
+    st_ = {"last_d": last_d, "last": last_v, "ath": ath, "ath_d": s.idxmax(),
+           "dd_ath": (last_v / ath - 1) * 100}
+    if eps and not eps[-1]["trough_confirmed"]:
+        e = eps[-1]
+        st_.update(mode="falling", ep=e,
+                   dd_peak=(last_v / e["peak"] - 1) * 100,
+                   from_trough=(last_v / e["trough"] - 1) * 100,
+                   to_recover=(e["peak"] / last_v - 1) * 100,
+                   confirm_level=min(e["trough"] * (1 + rebound_pct / 100), ath * 1.000001),
+                   days_peak=(last_d - e["peak_date"]).days,
+                   days_trough=(last_d - e["trough_date"]).days)
+        return st_
+    since = eps[-1]["trough_date"] if eps else s.index[0]
+    seg = s.loc[since:]
+    p_d = seg.idxmax()
+    p_v = float(seg.max())
+    st_.update(mode="rising", cand_d=p_d, cand=p_v,
+               dd_cand=(last_v / p_v - 1) * 100,
+               trigger=p_v * (1 - drop_pct / 100),
+               unrecovered=[e for e in eps if not e["recovered"]])
+    return st_
+
+
 # 4. 탭 화면 구성
-tab_home, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12, tab13, tab15, tab16 = st.tabs([
+tab_home, tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab10, tab11, tab12, tab13, tab15, tab16, tab17 = st.tabs([
     "🏠 Home", "📈 Page 1: 주가지수", "💱 Page 2: 환율 & 원자재",
     "Page 3: 상관관계", "Page 4: 미국 국채", "📊 Page 5: 반도체(D램)",
     "📉 Page 6: 삼성전자 괴리율", "🚢 Page 7: 한국 수출데이터",
     "🏦 Page 8: ECOS 매크로 지표", "⚠️ Page 9: 리스크 관리", "💧 Page 10: 단기자금시장", "🏆 Page 11: 종목·수급",
     "🏛️ Page 12: 미국 국채 입찰", "🌏 Page 13: 외국인 증권투자",
-    "🛡️ Page 15: 환헤지 타당성", "📰 Page 16: 뉴스 검색"
+    "🛡️ Page 15: 환헤지 타당성", "📰 Page 16: 뉴스 검색", "🐻 Page 17: 하락장 비교"
 ])
 
 # Page 9 리스크 관리 = 공포탐욕지수 · 이평선 상회 비율 · 풋콜 레이티오 · 예탁금·신용잔고.
@@ -5070,3 +5147,616 @@ with tab16:
                 st.download_button(
                     "CSV 저장", view.to_csv(index=False).encode("utf-8-sig"),
                     file_name=f"{nv_kw.strip()}_뉴스_{datetime.date.today():%Y%m%d}.csv", mime="text/csv")
+
+
+# ==========================================
+# [Page 17] 하락장 비교 — 고점 → 저점 → 회복 사이클 (회차 탐지: bear_market.py)
+# ==========================================
+def _bm_log_ticks(lo, hi):
+    """로그축 눈금: 1-2-5 단위(구간이 좁으면 더 촘촘하게)로 실제 숫자를 붙임."""
+    lo, hi = max(lo, 1e-9), max(hi, lo * 1.0001)
+    p0, p1 = math.floor(math.log10(lo)), math.ceil(math.log10(hi))
+    vals = []
+    for digits in ((1, 2, 5), (1, 1.5, 2, 3, 5, 7), (1, 1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 9)):
+        vals = [d * 10 ** p for p in range(p0, p1 + 1) for d in digits if lo <= d * 10 ** p <= hi]
+        if len(vals) >= 4:
+            break
+    return vals
+
+
+def _bm_fmt_num(v):
+    return f"{v:,.0f}" if v >= 100 else (f"{v:,.1f}" if v >= 10 else f"{v:g}")
+
+
+def _bm_xdtick(span_days):
+    """기간 길이에 맞춘 날짜축 눈금 간격(1월 기준)."""
+    yrs = span_days / 365.25
+    for lim, dt, lab in ((40, "M60", "5년"), (16, "M24", "2년"), (7, "M12", "1년"),
+                         (3, "M6", "6개월"), (1.2, "M3", "3개월")):
+        if yrs > lim:
+            return dt, lab
+    return "M1", "1개월"
+
+
+def _bm_ep_color(no):
+    return BM_EP_COLORS[(no - 1) % len(BM_EP_COLORS)]
+
+
+def _bm_style_table(df, selected_nos=(), pct_up=(), pct_dn=(), fmt=None):
+    """회차 표 공통 스타일: 상승률 초록, 낙폭 빨강, 선택 회차 연분홍, 잠정 회차 연노랑."""
+    # st.dataframe은 빈 칸(None/NaN)을 Styler의 na_rep와 상관없이 회색 'None'으로 그립니다.
+    # 그래서 빈 칸이 있는 열만 미리 표시용 문자열로 바꾸고('—'), 빈 칸 없는 열은 숫자로 둬서 정렬이 맞게 합니다.
+    fmt = dict(fmt or {})
+    df = df.copy()
+    for col in df.columns:
+        if df[col].isna().any():
+            f = fmt.pop(col, None)
+            df[col] = [("—" if pd.isna(v) else (f.format(v) if f else str(v))) for v in df[col]]
+    sty = df.style.format(fmt, na_rep="—")
+    if pct_up:
+        def _sign_color(v):
+            if isinstance(v, str):
+                v = -1 if v.startswith("-") else (1 if v.startswith("+") else 0)
+            if pd.isna(v) or v == 0:
+                return ""
+            return "color:#2b8a3e;font-weight:600" if v > 0 else "color:#c92a2a;font-weight:600"
+        sty = sty.map(_sign_color, subset=[c for c in pct_up if c in df.columns])
+    if pct_dn:
+        sty = sty.map(lambda v: "" if (isinstance(v, str) and v == "—") else "color:#c92a2a;font-weight:600",
+                      subset=[c for c in pct_dn if c in df.columns])
+    key_col = "회차 · 고점 유형"
+    if key_col in df.columns:
+        def _row_bg(row):
+            lab = str(row[key_col])
+            no = int(lab.split("회")[0]) if lab.split("회")[0].isdigit() else None
+            if "잠정" in lab:
+                return ["background-color:rgba(250,204,21,.16)"] * len(row)
+            if no in selected_nos:
+                return ["background-color:rgba(238,138,156,.16)"] * len(row)
+            return [""] * len(row)
+        sty = sty.apply(_row_bg, axis=1)
+    return sty
+
+
+with tab17:
+    st.subheader("🐻 하락장 비교 — 고점 · 저점 · 반등 사이클")
+    bm_main, bm_cmp, bm_data = st.tabs(["📉 종목별 하락장 분석", "🌐 시장 비교", "🗂️ 데이터 관리"])
+
+    # ------------------------------------------------------------------
+    # (1) 종목별 하락장 분석
+    # ------------------------------------------------------------------
+    with bm_main:
+        _asset_opts = list(BEAR_ASSETS) + ["✏️ 직접 입력"]
+        bm_asset = st.radio(
+            "자산", _asset_opts, index=_asset_opts.index("SOX"), horizontal=True, key="bm_asset",
+            format_func=lambda a: (f"🇰🇷 {a}" if a in BEAR_KR else (f"🌎 {a}" if a in BEAR_ASSETS else a)),
+        )
+        if bm_asset == "✏️ 직접 입력":
+            bm_ticker = st.text_input("야후 파이낸스 티커 (예: ^N225, ^HSI, NVDA, 035420.KS)", value="^N225",
+                                      key="bm_custom_ticker").strip()
+            bm_name = bm_ticker
+        else:
+            bm_ticker, bm_name = BEAR_ASSETS[bm_asset], bm_asset
+
+        cc1, cc2, cc3, cc4, cc5 = st.columns([5.2, 1.3, 1.5, 1.6, 1.4])
+        with cc1:
+            bm_period = st.radio("기간", list(BEAR_PERIODS) + ["직접"], index=2, horizontal=True, key="bm_period")
+        with cc2:
+            bm_years_custom = st.number_input("직접(년)", 1, 100, 40, key="bm_years_custom",
+                                              disabled=bm_period != "직접")
+        with cc3:
+            bm_drop = st.number_input("최소 하락폭 (%)", 5.0, 95.0, 20.0, 1.0, key="bm_drop",
+                                      help="고점 대비 이만큼 이상 빠져야 한 회차로 셉니다. 50% 초과도 입력할 수 있습니다.")
+        with cc4:
+            bm_rebound = st.number_input("저점 확정 최소 반등폭 (%)", 5.0, 1000.0, 80.0, 5.0, key="bm_rebound",
+                                         help="저점(최저 종가)에서 이만큼 오르면 저점을 확정합니다. "
+                                              "그 전에 누적 최고점을 넘어도 확정됩니다.")
+        with cc5:
+            bm_show_reb = st.checkbox("반등 고점 포함", value=True, key="bm_show_reb")
+            bm_log = st.checkbox("로그 축", value=True, key="bm_log")
+
+        if not bm_ticker:
+            bm_s, bm_err = pd.Series(dtype=float), "티커를 입력하세요."
+        else:
+            with st.spinner(f"{bm_name} 전체 시세를 받는 중…"):
+                bm_s, _bm_fetched, bm_err = get_bear_price(bm_ticker)
+        if bm_s.empty:
+            st.warning(f"{bm_name}({bm_ticker}) 시세를 불러오지 못했습니다 — {bm_err}")
+        else:
+            eps_all = get_bear_episodes(bm_ticker, float(bm_drop), float(bm_rebound))
+            last_d = bm_s.index[-1]
+            _yrs = bm_years_custom if bm_period == "직접" else BEAR_PERIODS[bm_period]
+            win_start = max(bm_s.index[0], last_d - pd.DateOffset(years=int(_yrs))) if _yrs else bm_s.index[0]
+            _per_label = f"{_yrs}년" if _yrs else "전체"
+
+            def _in_window(e):
+                end_e = e["recovery_date"] if e["recovered"] else last_d
+                return end_e >= win_start
+
+            eps_win = [e for e in eps_all if _in_window(e)]
+            eps_shown = [e for e in eps_win if bm_show_reb or e["peak_type"] == bm.PEAK_ATH]
+            ep_by_no = {e["no"]: e for e in eps_all}
+
+            st.caption(
+                f"고점에서 {bm_drop:g}% 이상 하락한 뒤, 이후 최저 종가에서 {bm_rebound:g}% 이상 반등하면(또는 "
+                f"누적 최고점을 넘으면) 저점을 확정합니다. **누적 최고점**은 자료 시작일부터 그날까지 가장 높은 "
+                f"종가, **반등 고점**은 직전 저점 이후 반등했지만 누적 최고점에 못 미친 고점입니다."
+            )
+
+            # ── 기준선(올해 고점 중 이후 낙폭이 가장 컸던 날) & 유사 경로 ─────────────
+            _yr_start = pd.Timestamp(last_d.year, 1, 1)
+            if (bm_s.index >= _yr_start).sum() >= 20:
+                ref_peak, ref_dd = bm.worst_peak_in_window(bm_s, _yr_start)
+                ref_label = f"{last_d.year}년"
+            else:
+                ref_peak, ref_dd = bm.worst_peak_in_window(bm_s, last_d - pd.Timedelta(days=365))
+                ref_label = "최근 1년"
+            ref_D = (last_d - ref_peak).days if ref_peak is not None else 0
+            sim = bm.path_similarity(bm_s, eps_all, ref_peak) if ref_peak is not None else pd.DataFrame()
+            ref_ep_no = next((e["no"] for e in eps_all if ref_peak is not None and e["peak_date"] == ref_peak), None)
+
+            # ── 비교 회차 선택(가격 차트 음영 · 경로 비교 · 세로 비교표에 공통) ──────────
+            sel_key = f"bm_sel_{bm_ticker}_{bm_drop:g}_{bm_rebound:g}"
+            _all_nos = [e["no"] for e in eps_all]
+            _top_sim = [int(n) for n in sim["no"].head(3)] if not sim.empty else []
+            _default_sel = sorted(set(_top_sim + ([ref_ep_no] if ref_ep_no else [])
+                                      + ([eps_all[-1]["no"]] if eps_all and not eps_all[-1]["recovered"] else [])))
+            if sel_key not in st.session_state:
+                st.session_state[sel_key] = _default_sel
+            else:   # 캐시가 갱신돼 회차 번호가 바뀌었으면 없는 번호를 걸러 multiselect 오류를 막음
+                st.session_state[sel_key] = [n for n in st.session_state[sel_key] if n in _all_nos]
+
+            def _bm_set_sel(key, v):
+                st.session_state[key] = v
+
+            # ── 오늘의 국면 ────────────────────────────────────────────
+            cur = bear_current_state(bm_s, eps_all, float(bm_drop), float(bm_rebound))
+            done_eps = [e for e in eps_all if e["trough_confirmed"]]
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(f"{bm_name} 종가 ({last_d:%Y-%m-%d})", _bm_fmt_num(cur["last"]),
+                      f"{cur['dd_ath']:+.1f}% (누적 고점 대비)", delta_color="off")
+            k2.metric(f"누적 고점 ({cur['ath_d']:%Y-%m-%d})", _bm_fmt_num(cur["ath"]),
+                      f"회복까지 {(cur['ath'] / cur['last'] - 1) * 100:+.1f}%", delta_color="off")
+            if cur["mode"] == "falling":
+                e = cur["ep"]
+                deeper = sum(1 for x in done_eps if x["mdd"] < e["mdd"])
+                k3.metric(f"진행 중: {e['no']}회 ({e['peak_type']})",
+                          f"{e['mdd']:.1f}% (저점 잠정)",
+                          f"고점 후 {cur['days_peak']}일 · 저점 후 {cur['days_trough']}일", delta_color="off",
+                          help="저점은 아직 확정되지 않았습니다. 아래 '저점 확정 조건'을 넘으면 확정됩니다.")
+                k4.metric("저점 대비 반등", f"{cur['from_trough']:+.1f}%",
+                          f"저점 확정선 {_bm_fmt_num(cur['confirm_level'])} (현재 대비 "
+                          f"{(cur['confirm_level'] / cur['last'] - 1) * 100:+.1f}%)", delta_color="off")
+                if done_eps:
+                    med_fall = float(pd.Series([x["fall_days"] for x in done_eps]).median())
+                    med_mdd = float(pd.Series([x["mdd"] for x in done_eps]).median())
+                    st.info(
+                        f"**{e['no']}회 하락장 진행 중** — {e['peak_date']:%Y-%m-%d} 고점 {_bm_fmt_num(e['peak'])}에서 "
+                        f"지금까지 최대 {e['mdd']:.1f}%({e['trough_date']:%Y-%m-%d}) 빠졌습니다. 과거 확정 회차 "
+                        f"{len(done_eps)}건 중 **{deeper}건({deeper / len(done_eps) * 100:.0f}%)이 이보다 깊었고**, "
+                        f"과거 중앙값은 MDD {med_mdd:.1f}% · 하락 {med_fall:.0f}일(현재 {e['fall_days']}일)입니다. "
+                        f"고점을 되찾으려면 {cur['to_recover']:+.1f}%가 필요합니다.", icon="🐻")
+            else:
+                k3.metric("국면", "상승 국면",
+                          f"고점 후보 {cur['cand_d']:%Y-%m-%d} 대비 {cur['dd_cand']:+.1f}%", delta_color="off")
+                k4.metric(f"회차 진입선 (−{bm_drop:g}%)", _bm_fmt_num(cur["trigger"]),
+                          f"현재 대비 {(cur['trigger'] / cur['last'] - 1) * 100:+.1f}%", delta_color="off",
+                          help="고점 후보에서 최소 하락폭만큼 내려오면 새 회차가 시작됩니다.")
+
+            # ── 차트 1: 종가 + 고점·저점 + 전고점 대비 낙폭 ─────────────────────
+            sel_nos = set(st.session_state.get(sel_key, []))
+            s_win = bm_s[bm_s.index >= win_start]
+            dd_all = bm.drawdown_series(bm_s)
+            dd_win = dd_all[dd_all.index >= win_start]
+            fig1 = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.63, 0.37],
+                                 vertical_spacing=0.05)
+            for e in eps_shown:
+                _sel = e["no"] in sel_nos
+                fig1.add_vrect(x0=e["peak_date"], x1=e["trough_date"], row="all", col=1, line_width=0,
+                               fillcolor="#e8879a" if _sel else "#f6c4ce", opacity=0.42 if _sel else 0.33,
+                               layer="below")
+            fig1.add_trace(go.Scatter(x=s_win.index, y=s_win.values, mode="lines", name="종가",
+                                      line=dict(color=BM_PRICE_C, width=1.3),
+                                      hovertemplate="%{x|%Y-%m-%d}<br>종가 %{y:,.2f}<extra></extra>"),
+                           row=1, col=1)
+            _pk = [e for e in eps_shown if e["peak_date"] >= win_start]
+            _tr = [e for e in eps_shown if e["trough_date"] >= win_start]
+            fig1.add_trace(go.Scatter(
+                x=[e["peak_date"] for e in _pk], y=[e["peak"] for e in _pk], mode="markers+text", name="고점",
+                marker=dict(color=BM_PEAK_C, size=8), text=[f"{e['no']}회" for e in _pk],
+                textposition="top center", textfont=dict(color=BM_PEAK_C, size=11),
+                customdata=[[e["peak_type"], e["rise_pct"]] for e in _pk],
+                hovertemplate="%{text} 고점 %{x|%Y-%m-%d}<br>%{y:,.2f} · %{customdata[0]}"
+                              "<br>직전 상승률 %{customdata[1]:+.1f}%<extra></extra>"), row=1, col=1)
+            fig1.add_trace(go.Scatter(
+                x=[e["trough_date"] for e in _tr], y=[e["trough"] for e in _tr], mode="markers+text",
+                name="저점 · 하락률",
+                marker=dict(color=BM_TROUGH_C, size=9,
+                            symbol=["triangle-up" if e["trough_confirmed"] else "triangle-up-open" for e in _tr]),
+                text=[f"{e['mdd']:.1f}%" + ("" if e["trough_confirmed"] else " (잠정)") for e in _tr],
+                textposition="bottom center", textfont=dict(color=BM_TROUGH_C, size=11),
+                customdata=[e["no"] for e in _tr],
+                hovertemplate="%{customdata}회 저점 %{x|%Y-%m-%d}<br>%{y:,.2f} · %{text}<extra></extra>"),
+                row=1, col=1)
+            fig1.add_trace(go.Scatter(x=dd_win.index, y=dd_win.values, mode="lines", name="전고점 대비 낙폭",
+                                      line=dict(color=BM_DD_C, width=1.2),
+                                      hovertemplate="%{x|%Y-%m-%d}<br>누적 고점 대비 %{y:.1f}%<extra></extra>"),
+                           row=2, col=1)
+            _first_green = True
+            for e in eps_shown:
+                if e["peak_type"] != bm.PEAK_REBOUND:
+                    continue
+                seg = bm_s.loc[e["peak_date"]:e["trough_date"]]
+                seg = seg[seg.index >= win_start]
+                if seg.empty:
+                    continue
+                fig1.add_trace(go.Scatter(x=seg.index, y=(seg / e["peak"] - 1) * 100, mode="lines",
+                                          name="반등 고점 대비 낙폭", showlegend=_first_green,
+                                          legendgroup="reb_dd", line=dict(color=BM_TROUGH_C, width=1.3),
+                                          hovertemplate=f"{e['no']}회 반등 고점 대비 " + "%{y:.1f}%<extra></extra>"),
+                               row=2, col=1)
+                _first_green = False
+            if len(s_win):
+                lo, hi = float(s_win.min()), float(s_win.max())
+                if bm_log:
+                    tv = _bm_log_ticks(lo, hi)
+                    fig1.update_yaxes(type="log", tickvals=tv, ticktext=[_bm_fmt_num(v) for v in tv],
+                                      range=[math.log10(lo * 0.8), math.log10(hi * 1.45)], row=1, col=1)
+                else:
+                    pad = (hi - lo) * 0.08
+                    fig1.update_yaxes(range=[lo - pad, hi + pad * 2], row=1, col=1)
+            _dmin = float(dd_win.min()) if len(dd_win) else -50
+            fig1.update_yaxes(title_text="종가", row=1, col=1)
+            fig1.update_yaxes(title_text="전고점 대비 낙폭", ticksuffix="%", range=[min(_dmin * 1.08, -5), 3],
+                              row=2, col=1)
+            _dt, _dt_lab = _bm_xdtick((last_d - win_start).days)
+            fig1.update_xaxes(range=[win_start, last_d + pd.Timedelta(days=max(20, (last_d - win_start).days // 18))],
+                              dtick=_dt, tick0="2000-01-01",
+                              tickformat="%Y" if _dt in ("M60", "M24", "M12") else "%Y-%m")
+            apply_title_and_legend(fig1, f"<b>{bm_name} 종가와 전고점 대비 낙폭</b>", height=640)
+            fig1.update_layout(hovermode="closest")
+            st.caption(f"{bm_s.index[0]:%Y-%m-%d} ~ {last_d:%Y-%m-%d} · {_per_label} | 눈금 간격 {_dt_lab} · 1월 기준 | "
+                       f"하락 구간 {len(eps_shown)}건 / 전체 {len(eps_all)}건 · 진한 음영 = 아래에서 고른 비교 회차")
+            st.plotly_chart(fig1, use_container_width=True, config={'scrollZoom': False})
+            st.markdown(
+                f'<div style="background:rgba(128,128,128,.08);border-radius:8px;padding:8px 14px;font-size:14px;">'
+                f'{last_d:%Y-%m-%d} &nbsp;&nbsp; 종가 <b>{cur["last"]:,.2f}</b> &nbsp;&nbsp; 누적 고점 '
+                f'<b>{cur["ath"]:,.2f}</b> &nbsp;&nbsp; 낙폭 <b style="color:#c92a2a;">{cur["dd_ath"]:.1f}%</b></div>',
+                unsafe_allow_html=True)
+            st.write("")
+
+            # ── 비교 회차 선택 ─────────────────────────────────────────
+            sb1, sb2, sb3, sb4 = st.columns([6, 1.2, 1.2, 1.2])
+            with sb1:
+                st.multiselect(
+                    "비교할 회차 (가격 차트 진한 음영 · 경로 비교 · 세로 비교표에 함께 적용)", _all_nos, key=sel_key,
+                    format_func=lambda n: (f"{n}회 · {ep_by_no[n]['peak_date']:%Y-%m-%d} "
+                                           f"({ep_by_no[n]['mdd']:.0f}%{'' if ep_by_no[n]['trough_confirmed'] else ', 잠정'})"),
+                )
+            sb2.button("전체 선택", key=f"{sel_key}_all", on_click=_bm_set_sel, args=(sel_key, _all_nos),
+                       use_container_width=True)
+            sb3.button(f"{last_d.year}년만", key=f"{sel_key}_yr", use_container_width=True, on_click=_bm_set_sel,
+                       args=(sel_key, [e["no"] for e in eps_all if e["peak_date"].year == last_d.year]))
+            sb4.button("유사 Top3", key=f"{sel_key}_sim", use_container_width=True, on_click=_bm_set_sel,
+                       args=(sel_key, _default_sel), help="오늘까지의 경로가 가장 비슷한 과거 회차 3개 + 진행 중 회차")
+            sel_eps = [ep_by_no[n] for n in st.session_state.get(sel_key, []) if n in ep_by_no]
+
+            # ── 차트 2: 하락장별 경로 비교 (고점 = 100) ─────────────────────────
+            st.markdown("#### 하락장별 경로 비교 · 고점 = 100")
+            pc1, pc2, pc3 = st.columns([1.4, 1.4, 3])
+            _hz = {"6개월": 182, "1년": 365, "2년": 730, "3년": 1095, "5년": 1825, "10년": 3650}
+            with pc1:
+                bm_hz_lab = st.selectbox("고점 이후", list(_hz), index=2, key="bm_hz")
+            with pc2:
+                bm_min_tick = st.selectbox("최소 눈금 간격", [30, 60, 90, 180, 365], index=0, key="bm_min_tick",
+                                           format_func=lambda d: f"{d}일")
+            with pc3:
+                bm_proj = st.checkbox("유사 회차의 '그다음 경로'를 오늘 수준에 이어 그리기 (점선)", value=True,
+                                      key="bm_proj")
+            bm_hz = max(_hz[bm_hz_lab], ref_D + 30)
+            _tick = next((t for t in (30, 60, 90, 120, 180, 365, 730, 1460) if t >= bm_min_tick and bm_hz / t <= 13), 1460)
+
+            fig2 = go.Figure()
+            fig2.add_hline(y=100, line_color="#adb5bd", line_width=1)
+            at_D = []
+            for e in sel_eps:
+                if e["no"] == ref_ep_no:
+                    continue
+                p = bm.peak_path(bm_s, e["peak_date"], bm_hz)
+                if p.empty:
+                    continue
+                col = _bm_ep_color(e["no"])
+                fig2.add_trace(go.Scatter(
+                    x=p.index, y=p.values, mode="lines", name=f"{e['no']}회 · {e['peak_date']:%Y-%m-%d}",
+                    line=dict(color=col, width=1.4), opacity=0.9,
+                    hovertemplate=f"{e['no']}회 {e['peak_date']:%Y-%m-%d}" + "<br>고점 후 %{x}일 · %{y:.2f}<extra></extra>"))
+                if len(p) > ref_D:
+                    at_D.append((f"{e['peak_date']:%Y-%m-%d}", float(p.iloc[ref_D]), col))
+            ref_path = bm.peak_path(bm_s, ref_peak, ref_D) if ref_peak is not None and ref_D > 0 else pd.Series(dtype=float)
+            if not ref_path.empty:
+                _ref_name = f"{ref_label} · {ref_peak:%Y-%m-%d} 고점" + (f" ({ref_ep_no}회)" if ref_ep_no else "")
+                fig2.add_trace(go.Scatter(
+                    x=ref_path.index, y=ref_path.values, mode="lines", name=_ref_name,
+                    line=dict(color=BM_REF_C, width=3.4),
+                    hovertemplate=_ref_name + "<br>고점 후 %{x}일 · %{y:.2f}<extra></extra>"))
+                _ref_now = float(ref_path.iloc[-1])
+                fig2.add_annotation(x=ref_D, y=_ref_now, text=f"{last_d.year} · {_ref_now:.2f}", showarrow=False,
+                                    xanchor="left", xshift=6, font=dict(color=BM_REF_C, size=12))
+                fig2.add_vline(x=ref_D, line_dash="dot", line_color="#868e96")
+                at_D.append((f"{ref_peak:%Y-%m-%d}", _ref_now, BM_REF_C))
+                if bm_proj and not sim.empty:
+                    for _, r in sim.head(3).iterrows():
+                        e = ep_by_no[int(r["no"])]
+                        p = bm.peak_path(bm_s, e["peak_date"], bm_hz)
+                        if len(p) <= ref_D + 1:
+                            continue
+                        fut = p.iloc[ref_D:] / float(p.iloc[ref_D]) * _ref_now
+                        fig2.add_trace(go.Scatter(
+                            x=fut.index, y=fut.values, mode="lines", name=f"{e['no']}회 경로를 오늘에 이어붙임",
+                            line=dict(color=_bm_ep_color(e["no"]), width=1.3, dash="dot"), opacity=0.75,
+                            hovertemplate=f"{e['no']}회처럼 움직이면" + "<br>고점 후 %{x}일 · %{y:.2f}<extra></extra>"))
+            apply_title_and_legend(fig2, f"<b>고점 후 0 ~ {bm_hz}일 · 눈금 간격 {_tick}일</b>", height=520)
+            fig2.update_xaxes(range=[0, bm_hz], dtick=_tick, ticksuffix="일", title_text="고점 후 경과일(달력일)")
+            fig2.update_yaxes(title_text="고점 = 100")
+            st.caption(
+                f"고점일을 0일로 맞추고 종가를 고점 대비 100으로 환산했습니다. 휴장일에는 직전 거래일 종가를 씁니다. "
+                f"**굵은 빨간 선은 {ref_peak:%Y-%m-%d} 고점 기준**입니다 — {ref_label} 고점 중 이후 낙폭이 가장 컸던 "
+                f"날({ref_dd:.1f}%)을 비교용으로 표시하며, 기준폭(−{bm_drop:g}%) 미달이면 회차 집계에서는 제외됩니다."
+                if ref_peak is not None else "올해 기준선을 만들 자료가 부족합니다."
+            )
+            st.plotly_chart(fig2, use_container_width=True, config={'scrollZoom': False})
+            if at_D:
+                st.markdown(
+                    f'<div style="background:rgba(128,128,128,.08);border-radius:8px;padding:8px 14px;font-size:14px;">'
+                    f'<b>고점 후 {ref_D}일</b> &nbsp; ' + " &nbsp;&nbsp; ".join(
+                        f'{d} <b style="color:{c};">{v:.2f}</b>' for d, v, c in at_D) + '</div>',
+                    unsafe_allow_html=True)
+                st.write("")
+
+            # ── 유사 경로 순위 ──────────────────────────────────────────
+            if not sim.empty and ref_D > 0:
+                with st.expander(f"🔎 오늘까지 {ref_D}일 경로가 비슷한 과거 회차 — 그 회차는 이후 어떻게 움직였나", expanded=True):
+                    _sim = sim.head(6).copy()
+                    show = pd.DataFrame({
+                        "회차": [f"{int(n)}회 · {t}" for n, t in zip(_sim["no"], _sim["peak_type"])],
+                        "고점일": _sim["peak_date"].dt.date,
+                        "경로 차이(RMSE)": _sim["rmse"],
+                        f"고점 후 {ref_D}일 수준": _sim["level_at_D"],
+                        "해당 회차 MDD": _sim["mdd"],
+                        "이후 1개월": _sim["next_30"], "이후 3개월": _sim["next_91"],
+                        "이후 6개월": _sim["next_182"], "이후 1년": _sim["next_365"],
+                    })
+                    _pc = ["이후 1개월", "이후 3개월", "이후 6개월", "이후 1년"]
+                    med = show.head(3)[_pc].median()
+                    st.dataframe(
+                        _bm_style_table(show, pct_up=_pc, pct_dn=["해당 회차 MDD"], fmt={
+                            "경로 차이(RMSE)": "{:.1f}", f"고점 후 {ref_D}일 수준": "{:.1f}", "해당 회차 MDD": "{:.1f}%",
+                            **{c: "{:+.1f}%" for c in _pc}}),
+                        use_container_width=True, hide_index=True)
+                    _parts = [f"{c.replace('이후 ', '')} {v:+.1f}% (→ {_bm_fmt_num(cur['last'] * (1 + v / 100))})"
+                              for c, v in med.items() if pd.notna(v)]
+                    if _parts:
+                        st.markdown("**유사 Top3 중앙값을 오늘 종가에 대입하면:** " + " · ".join(_parts))
+                    st.caption("경로 차이 = 고점 이후 0일부터 오늘과 같은 경과일까지, 고점=100 기준 일별 값 차이의 RMSE(작을수록 "
+                               "비슷). '이후' 수익률은 그 회차의 같은 경과일 시점부터 잰 값입니다. 과거 경로가 반복된다는 "
+                               "보장은 없으며, 시나리오 범위를 가늠하는 참고용입니다.")
+
+            # ── 표 1: 하락장 비교 ───────────────────────────────────────
+            st.markdown("#### 하락장 비교")
+            tv1, tv2 = st.columns([3, 1])
+            with tv1:
+                bm_view = st.radio("보기", ["하락 반등", "전체 기간·수익률"], horizontal=True, key="bm_view",
+                                   label_visibility="collapsed")
+            n_conf = sum(1 for e in eps_shown if e["trough_confirmed"])
+            n_rec = sum(1 for e in eps_shown if e["recovered"])
+            fc = bm.forward_counts(eps_shown)
+            st.caption(
+                f"{_per_label} · {bm_s.index[0]:%Y-%m-%d} ~ {last_d:%Y-%m-%d} · 고점일 기준 · {len(eps_shown)}건 "
+                f"(전체 기간 회차 번호 유지) | 집계 대상: 저점 확정 {n_conf}건 · 고점 회복 완료 {n_rec}건 · 수익률 집계 "
+                + " · ".join(f"{k} {v}건" for k, v in fc.items())
+            )
+            if not eps_shown:
+                st.info("이 기간·조건에 해당하는 하락 구간이 없습니다. 최소 하락폭을 낮추거나 기간을 늘려 보세요.")
+            else:
+                sm = bm.summary_rows(eps_shown)
+                if bm_view == "하락 반등":
+                    t1 = bm.episodes_table(eps_shown)
+                    fmt1 = {"고점": "{:,.2f}", "직전 상승률": "{:+.1f}%", "직전 상승일수": "{:,.0f}", "저점": "{:,.2f}",
+                            "MDD": "{:.1f}%", "하락일": "{:,.0f}", "회복 지수": "{:,.2f}", "반등일": "{:,.0f}"}
+                    st.dataframe(_bm_style_table(t1, sel_nos, pct_up=["직전 상승률"], pct_dn=["MDD"], fmt=fmt1),
+                                 use_container_width=True, hide_index=True, height=min(35 * (len(t1) + 1) + 3, 640))
+                    if not sm.empty:
+                        sm_v = sm[["구분", "직전 상승률", "직전 상승일수", "직전 상승 기간", "MDD", "하락일", "하락 기간",
+                                   "반등일", "반등 기간"]]
+                        st.dataframe(_bm_style_table(sm_v, pct_up=["직전 상승률"], pct_dn=["MDD"], fmt={
+                            "직전 상승률": "{:+.1f}%", "직전 상승일수": "{:,.0f}", "MDD": "{:.1f}%",
+                            "하락일": "{:,.0f}", "반등일": "{:,.0f}"}), use_container_width=True, hide_index=True)
+                    csv_df = t1
+                else:
+                    t2 = bm.returns_table(eps_shown)
+                    _rc = [c for c in t2.columns if c.startswith("저점 후")]
+                    st.dataframe(_bm_style_table(t2, sel_nos, pct_up=_rc, pct_dn=["MDD"], fmt={
+                        "MDD": "{:.1f}%", "전체(일)": "{:,.0f}", **{c: "{:+.1f}%" for c in _rc}}),
+                        use_container_width=True, hide_index=True, height=min(35 * (len(t2) + 1) + 3, 640))
+                    if not sm.empty:
+                        sm_v = sm[["구분", "MDD", "전체(일)", "전체 기간"] + _rc]
+                        st.dataframe(_bm_style_table(sm_v, pct_up=_rc, pct_dn=["MDD"], fmt={
+                            "MDD": "{:.1f}%", "전체(일)": "{:,.0f}", **{c: "{:+.1f}%" for c in _rc}}),
+                            use_container_width=True, hide_index=True)
+                    csv_df = t2
+                st.caption(
+                    "**직전 상승률**은 직전 확정 저점의 실제 저점일 종가부터 이번 고점 종가까지의 상승률입니다. 기간을 좁히거나 "
+                    "반등 고점을 숨겨도 직전 저점은 유지하며, 첫 회차만 자료 시작일 종가를 기준으로 합니다. 일수는 달력일, "
+                    "'*'는 아직 회복 전이라 오늘까지 센 잠정값입니다. 평균·중앙값은 저점 잠정 회차를 빼고, 반등 값은 회복이 "
+                    "끝난 회차만으로 계산합니다. 연노랑 = 저점 잠정, 연분홍 = 비교 회차.")
+                st.download_button("CSV 저장", csv_df.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"하락장비교_{bm_name}_{last_d:%Y%m%d}.csv", mime="text/csv",
+                                   key="bm_csv_main")
+
+            # ── 표 2: 선택 회차 세로 비교 ────────────────────────────────
+            if sel_eps:
+                st.markdown("#### 선택 회차 나란히 비교")
+                _cur_no = eps_all[-1]["no"] if eps_all and not eps_all[-1]["recovered"] else None
+                _labels = {}
+                with st.expander("✏️ 열 이름 바꾸기 (예: IT버블 · 인플레이션 · 현재)", expanded=False):
+                    lc = st.columns(min(len(sel_eps), 6))
+                    for i, e in enumerate(sel_eps):
+                        _def = "현재" if e["no"] == _cur_no else f"{e['no']}회 ({e['peak_date'].year})"
+                        _labels[e["no"]] = lc[i % len(lc)].text_input(
+                            f"{e['no']}회", value=_def, key=f"bm_lab_{bm_ticker}_{e['no']}")
+                # 같은 이름이 겹치면 열이 사라지므로 번호를 붙여 구분
+                _seen = {}
+                for n, v in list(_labels.items()):
+                    v = v.strip() or f"{n}회"
+                    _labels[n] = v if v not in _seen.values() else f"{v} ({n}회)"
+                    _seen[n] = _labels[n]
+                ct = bm.comparison_table(sel_eps, _labels, at_day=ref_D if ref_D > 0 else None, close=bm_s)
+                _hl = {"직전 상승률", "MDD", "반등 기간"}
+
+                def _ct_style(row):
+                    base = "background-color:rgba(238,138,156,.18);font-weight:700;" if row.name in _hl else ""
+                    if row.name == "MDD":
+                        base += "color:#c92a2a;"
+                    return [base] * len(row)
+                st.dataframe(ct.style.apply(_ct_style, axis=1), use_container_width=True,
+                             height=35 * (len(ct) + 1) + 3)
+                st.download_button("세로 비교표 CSV", ct.to_csv().encode("utf-8-sig"),
+                                   file_name=f"하락장_회차비교_{bm_name}_{last_d:%Y%m%d}.csv", mime="text/csv",
+                                   key="bm_csv_cmp")
+
+    # ------------------------------------------------------------------
+    # (2) 시장 비교 — 8개 시장의 현재 국면을 한 표로
+    # ------------------------------------------------------------------
+    with bm_cmp:
+        st.caption("8개 시장을 같은 기준(최소 하락폭 · 저점 확정 반등폭)으로 돌려 지금 어느 국면인지, 과거 하락장과 비교해 "
+                   "얼마나 깊은지 한 번에 봅니다. 처음 켤 때 8개 시장 전체 시세를 받느라 시간이 걸리고, 이후 1시간은 캐시를 씁니다.")
+        mc1, mc2, mc3 = st.columns([1.3, 1.6, 4])
+        with mc1:
+            cmp_drop = st.number_input("최소 하락폭 (%)", 5.0, 95.0, 20.0, 1.0, key="bm_cmp_drop")
+        with mc2:
+            cmp_reb = st.number_input("저점 확정 최소 반등폭 (%)", 5.0, 1000.0, 80.0, 5.0, key="bm_cmp_reb")
+        with mc3:
+            st.write("")
+            cmp_on = st.toggle("8개 시장 불러와 비교하기", value=False, key="bm_cmp_on")
+        if cmp_on:
+            rows, paths = [], {}
+            prog = st.progress(0.0, text="시세 받는 중…")
+            for i, (nm, tk) in enumerate(BEAR_ASSETS.items()):
+                prog.progress((i + 1) / len(BEAR_ASSETS), text=f"{nm} 계산 중…")
+                s_, _, err_ = get_bear_price(tk)
+                if s_.empty:
+                    rows.append({"시장": nm, "상태": f"오류: {err_}"})
+                    continue
+                eps_ = get_bear_episodes(tk, float(cmp_drop), float(cmp_reb))
+                c_ = bear_current_state(s_, eps_, float(cmp_drop), float(cmp_reb))
+                done_ = [e for e in eps_ if e["trough_confirmed"]]
+                rec_ = [e for e in done_ if e["recovered"]]
+                row = {"시장": nm, "자료 시작": s_.index[0].date(), "최근 종가": c_["last"],
+                       "누적 고점일": c_["ath_d"].date(), "누적 고점 대비": c_["dd_ath"]}
+                if c_["mode"] == "falling":
+                    e = c_["ep"]
+                    row.update({"상태": f"{e['no']}회 하락장 (저점 잠정)", "진행 회차 고점일": e["peak_date"].date(),
+                                "진행 회차 MDD": e["mdd"], "고점 후 일수": c_["days_peak"],
+                                "저점 대비 반등": c_["from_trough"],
+                                "과거 중 더 깊었던 비율": (sum(1 for x in done_ if x["mdd"] < e["mdd"]) / len(done_) * 100
+                                                    if done_ else None)})
+                else:
+                    unrec = c_["unrecovered"]
+                    row.update({"상태": "상승 국면" if not unrec else f"상승 국면 (미회복 {len(unrec)}건)",
+                                "진행 회차 고점일": c_["cand_d"].date(), "진행 회차 MDD": c_["dd_cand"],
+                                "고점 후 일수": (c_["last_d"] - c_["cand_d"]).days, "저점 대비 반등": None,
+                                "과거 중 더 깊었던 비율": None})
+                row.update({
+                    "회차 수": len(eps_),
+                    "과거 평균 MDD": float(pd.Series([e["mdd"] for e in done_]).mean()) if done_ else None,
+                    "과거 중앙 하락기간": bm.fmt_days(float(pd.Series([e["fall_days"] for e in done_]).median())) if done_ else "—",
+                    "과거 중앙 반등기간": bm.fmt_days(float(pd.Series([e["rebound_days"] for e in rec_]).median())) if rec_ else "—",
+                })
+                rows.append(row)
+                rp, _ = bm.worst_peak_in_window(s_, pd.Timestamp(s_.index[-1].year, 1, 1))
+                if rp is not None and (s_.index[-1] - rp).days > 0:
+                    paths[nm] = (rp, bm.peak_path(s_, rp, (s_.index[-1] - rp).days))
+            prog.empty()
+            cmp_df = pd.DataFrame(rows)
+            _pcols = ["누적 고점 대비", "진행 회차 MDD", "저점 대비 반등", "과거 평균 MDD", "과거 중 더 깊었던 비율"]
+            st.dataframe(
+                _bm_style_table(cmp_df, pct_up=["저점 대비 반등"], pct_dn=["누적 고점 대비", "진행 회차 MDD", "과거 평균 MDD"],
+                                fmt={"최근 종가": "{:,.2f}", "고점 후 일수": "{:,.0f}", "회차 수": "{:,.0f}",
+                                     **{c: "{:+.1f}%" for c in _pcols if c != "과거 중 더 깊었던 비율"},
+                                     "과거 중 더 깊었던 비율": "{:.0f}%"}),
+                use_container_width=True, hide_index=True)
+            st.caption("'진행 회차'는 하락장 중이면 그 회차의 고점·MDD(잠정), 상승 국면이면 직전 저점 이후 최고점(고점 후보)과 "
+                       "그 대비 현재 낙폭입니다. '과거 중 더 깊었던 비율'은 저점이 확정된 과거 회차 중 MDD가 현재보다 깊었던 비율 — "
+                       "낮을수록 이미 역사적으로 깊은 하락입니다.")
+            ok = cmp_df.dropna(subset=["누적 고점 대비"]) if "누적 고점 대비" in cmp_df else pd.DataFrame()
+            if not ok.empty:
+                gc1, gc2 = st.columns(2)
+                with gc1:
+                    figb = go.Figure()
+                    figb.add_trace(go.Bar(y=ok["시장"], x=ok["누적 고점 대비"], orientation="h", name="누적 고점 대비",
+                                          marker_color=BM_DD_C, texttemplate="%{x:.1f}%", textposition="outside"))
+                    figb.add_trace(go.Bar(y=ok["시장"], x=ok["진행 회차 MDD"], orientation="h", name="진행 회차 고점 대비 최대",
+                                          marker_color="#f08c9c", texttemplate="%{x:.1f}%", textposition="outside"))
+                    figb.add_vline(x=-cmp_drop, line_dash="dot", line_color=BM_PEAK_C)
+                    apply_title_and_legend(figb, "<b>지금 얼마나 빠져 있나</b>", height=460)
+                    figb.update_layout(barmode="group")
+                    figb.update_xaxes(ticksuffix="%")
+                    figb.update_yaxes(autorange="reversed")
+                    st.plotly_chart(figb, use_container_width=True, config={'scrollZoom': False})
+                with gc2:
+                    figp = go.Figure()
+                    figp.add_hline(y=100, line_color="#adb5bd", line_width=1)
+                    for i, (nm, (rp, p)) in enumerate(paths.items()):
+                        figp.add_trace(go.Scatter(x=p.index, y=p.values, mode="lines", name=f"{nm} ({rp:%m-%d})",
+                                                  line=dict(color=BM_EP_COLORS[i % len(BM_EP_COLORS)], width=1.8),
+                                                  hovertemplate=f"{nm} {rp:%Y-%m-%d} 고점" +
+                                                                "<br>고점 후 %{x}일 · %{y:.2f}<extra></extra>"))
+                    apply_title_and_legend(figp, "<b>올해 고점(이후 낙폭 최대일) = 100 경로</b>", height=460)
+                    figp.update_xaxes(title_text="고점 후 경과일", ticksuffix="일")
+                    figp.update_yaxes(title_text="고점 = 100")
+                    st.plotly_chart(figp, use_container_width=True, config={'scrollZoom': False})
+            st.download_button("시장 비교 CSV", cmp_df.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"하락장_시장비교_{datetime.date.today():%Y%m%d}.csv", mime="text/csv",
+                               key="bm_csv_market")
+
+    # ------------------------------------------------------------------
+    # (3) 데이터 관리
+    # ------------------------------------------------------------------
+    with bm_data:
+        st.caption("모든 시세는 야후 파이낸스 일별 종가(액면분할 반영 · 배당 미반영)를 전체 기간으로 받아 1시간 캐시합니다. "
+                   "회차 탐지 규칙과 표의 정의는 저장소의 bear_market.py 맨 위에 적어 두었습니다.")
+        dc1, dc2 = st.columns([2, 3])
+        with dc1:
+            if st.button("🔄 시세 캐시 비우고 다시 받기", key="bm_clear"):
+                get_bear_price.clear()
+                get_bear_episodes.clear()
+                st.success("캐시를 비웠습니다. 다음 조회 때 새로 받습니다.")
+        with dc2:
+            data_on = st.toggle("8개 시장 자료 현황 보기", value=False, key="bm_data_on")
+        if data_on:
+            info = []
+            for nm, tk in BEAR_ASSETS.items():
+                s_, fetched_, err_ = get_bear_price(tk)
+                info.append({"시장": nm, "티커": tk,
+                             "시작일": s_.index[0].date() if not s_.empty else None,
+                             "마지막일": s_.index[-1].date() if not s_.empty else None,
+                             "거래일 수": len(s_), "최근 종가": float(s_.iloc[-1]) if not s_.empty else None,
+                             "받은 시각": fetched_, "오류": err_ or ""})
+            st.dataframe(pd.DataFrame(info).style.format({"최근 종가": "{:,.2f}", "거래일 수": "{:,.0f}"}, na_rep="—"),
+                         use_container_width=True, hide_index=True)
+        dl_name = st.selectbox("내려받을 시장", list(BEAR_ASSETS), index=list(BEAR_ASSETS).index("SOX"), key="bm_dl")
+        dl_s, _, dl_err = get_bear_price(BEAR_ASSETS[dl_name])
+        if dl_s.empty:
+            st.warning(f"{dl_name} 시세가 없습니다 — {dl_err}")
+        else:
+            d1, d2 = st.columns(2)
+            d1.download_button(f"{dl_name} 일별 종가 CSV ({len(dl_s):,}일)",
+                               dl_s.rename("Close").to_frame().to_csv().encode("utf-8-sig"),
+                               file_name=f"{dl_name}_close.csv", mime="text/csv", key="bm_dl_close")
+            _eps_dl = get_bear_episodes(BEAR_ASSETS[dl_name], 20.0, 80.0)
+            if _eps_dl:
+                _full = bm.episodes_table(_eps_dl).merge(
+                    bm.returns_table(_eps_dl).drop(columns=["고점일", "저점일", "회복일", "MDD"]), on="회차 · 고점 유형")
+                d2.download_button(f"{dl_name} 하락장 회차 CSV (20%/80% 기준, {len(_eps_dl)}건)",
+                                   _full.to_csv(index=False).encode("utf-8-sig"),
+                                   file_name=f"{dl_name}_bear_episodes.csv", mime="text/csv", key="bm_dl_eps")
