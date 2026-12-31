@@ -1809,6 +1809,77 @@ def get_investor_flows(market: str, start: str, end: str):
     return df[(df.fillna(0) != 0).any(axis=1)], "네이버 증권(개인·외국인·기관만)"
 
 
+# ---------------------------------------------------------------------------
+# Page 11 시장 수급 — 외국인 순매수를 '시장 크기'로 나눈 비율
+# ---------------------------------------------------------------------------
+# 외국인 매도 '금액'은 시장이 커질수록 커지기 마련이라, 2026년의 수십조 매도와 2008년의 매도를
+# 금액으로 바로 비교하면 과장됩니다. 그래서 같은 기간 평균 시가총액으로 나눠 비율(%)로 봅니다.
+#   연간 비율 = 그해 외국인 순매수 합계 ÷ 그해 일평균 시가총액 × 100
+#   롤링 비율 = 최근 N거래일 외국인 순매수 합계 ÷ 같은 N거래일 평균 시가총액 × 100
+# 시가총액은 금융투자협회 FreeSIS(get_credit_deposit, 1999~ 일별), 외국인 순매수는 두 곳을 잇습니다.
+#   · 2016-05-13 ~ 오늘: Daum 금융 API(이 날짜 이전 이력은 주지 않음)
+#   · 그 이전: foreign_flow_history.csv — 네이버 증권 일별 API(m.stock.naver.com …/trend)를 한 번 받아
+#     저장소에 넣은 값(네이버 자료가 시작하는 2004년 말부터). 과거 값은 바뀌지 않으므로 매번 받지 않습니다.
+#   겹치는 날은 Daum 값을 씁니다. 둘 다 한국거래소 집계이며 로그인이 필요 없습니다.
+FMC_MARKETS = {"코스피": ("KOSPI", "시총_코스피"), "코스닥": ("KOSDAQ", "시총_코스닥")}
+FMC_ROLL = {"1개월": 21, "3개월": 63, "6개월": 126, "12개월": 252}
+FOREIGN_FLOW_CSV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "foreign_flow_history.csv")
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def get_foreign_flow_history(market: str):
+    """외국인 일별 순매수 전체 이력(억원) = 번들 CSV(과거) + Daum(최근). 반환: (Series, 오류 메시지 또는 None)"""
+    old = pd.Series(dtype=float)
+    try:
+        csv = pd.read_csv(FOREIGN_FLOW_CSV, index_col="date", parse_dates=["date"])
+        if market in csv:
+            old = csv[market].dropna()
+    except Exception:
+        pass
+    err = None
+    try:
+        new = _daum_investor_flows(market, pd.Timestamp("1990-01-01"))["외국인"].dropna()
+    except Exception as e:
+        new, err = pd.Series(dtype=float), f"Daum 최근 자료 실패({type(e).__name__}) — 번들 CSV 구간만 표시"
+    s = pd.concat([old[old.index < new.index.min()] if len(new) else old, new]).sort_index()
+    if s.empty:
+        return s, err or "외국인 순매수 자료가 없습니다."
+    return s, err
+
+
+def foreign_mcap_frame(flow_eok: pd.Series, mcap_jo: pd.Series) -> pd.DataFrame:
+    """일별 외국인 순매수(조원)와 시가총액(조원)을 순매수 거래일 기준으로 맞춤.
+    휴장·미집계로 시가총액이 빈 날은 직전 값(최대 5일)으로 채웁니다."""
+    flow = flow_eok.dropna() / 1e4
+    mc = mcap_jo.dropna()
+    if flow.empty or mc.empty:
+        return pd.DataFrame(columns=["flow", "mcap"])
+    mc = mc.reindex(mc.index.union(flow.index)).ffill(limit=5).reindex(flow.index)
+    df = pd.DataFrame({"flow": flow, "mcap": mc}).dropna()
+    return df[df.index >= mcap_jo.dropna().index.min()]
+
+
+def foreign_mcap_yearly(df: pd.DataFrame) -> pd.DataFrame:
+    """연도별 순매수 합계(조원) · 일평균 시총(조원) · 비율(%) · 거래일 수 · 부분연도 여부."""
+    if df.empty:
+        return pd.DataFrame()
+    g = df.groupby(df.index.year)
+    y = pd.DataFrame({"순매수": g["flow"].sum(), "평균시총": g["mcap"].mean(), "거래일": g["flow"].size(),
+                      "첫날": g.apply(lambda x: x.index.min()), "끝날": g.apply(lambda x: x.index.max())})
+    y["비율"] = y["순매수"] / y["평균시총"] * 100
+    # 첫 해가 1월 중순 이후 시작하거나 마지막 해가 12월 20일 전에 끝나면 부분 연도
+    y["부분"] = [(r.첫날 > pd.Timestamp(yr, 1, 15)) or (r.끝날 < pd.Timestamp(yr, 12, 20)) for yr, r in y.iterrows()]
+    y.index.name = "연도"
+    return y
+
+
+def foreign_mcap_rolling(df: pd.DataFrame, window: int) -> pd.Series:
+    """최근 window거래일 순매수 합계 ÷ 같은 기간 평균 시총 × 100 (%)."""
+    if len(df) < window:
+        return pd.Series(dtype=float)
+    return (df["flow"].rolling(window).sum() / df["mcap"].rolling(window).mean() * 100).dropna()
+
+
 @st.cache_data(ttl=3600, show_spinner=False)
 def get_usdkrw(start_date_str: str):
     df = yf.download("KRW=X", start=start_date_str, progress=False)
@@ -4570,8 +4641,15 @@ def get_credit_deposit(tables=tuple(FREESIS_TABLES)):
         cols = FREESIS_TABLES[obj]
         body = {"dmSearch": {"tmpV40": "1000000", "tmpV41": "1", "tmpV1": "D", "tmpV45": "19990101",
                              "tmpV46": datetime.date.today().strftime("%Y%m%d"), "OBJ_NM": obj}}
-        r = requests.post(FREESIS_URL, json=body, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
-        r.raise_for_status()
+        for _try in range(3):   # FreeSIS가 가끔 연결을 끊어(reset) 짧게 쉬고 다시 시도
+            try:
+                r = requests.post(FREESIS_URL, json=body, headers={"User-Agent": "Mozilla/5.0"}, timeout=30)
+                r.raise_for_status()
+                break
+            except requests.RequestException:
+                if _try == 2:
+                    raise
+                time.sleep(1.5 * (_try + 1))
         df = pd.DataFrame(r.json()["ds1"])
         df.index = pd.to_datetime(df.pop("TMPV1"))
         parts.append(df[list(cols)].rename(columns=cols).astype(float))
@@ -4994,6 +5072,153 @@ with sub_market:   # Page 11 하위 탭 — 컨테이너는 나중에 채워도 
 - **연기금**: 국민연금 등. 자산배분 리밸런싱(주가 급락 시 매수, 급등 시 매도)으로 역추세 성격이 강합니다.
 - **기타법인**: 일반 기업. 자사주 매입·소각이 늘면 크게 순매수로 잡힙니다(코스피 개인+외국인+기관 합이 0이 안 되는 주된 이유).
             """)
+
+    # --- 외국인 순매수 ÷ 시가총액 ------------------------------------------------
+    st.divider()
+    st.subheader("📏 외국인 순매수, 시장 크기로 나누면")
+    st.caption("외국인 매도 '금액'은 시장이 커질수록 커지기 마련입니다. 같은 기간 **평균 시가총액으로 나눈 비율(%)**로 봐야 "
+               "해마다 공정하게 비교할 수 있습니다. 연간 비율 = 그해 외국인 순매수 합계 ÷ 그해 일평균 시가총액 × 100.")
+    f1, f2, f3 = st.columns([2.2, 1.3, 3])
+    fmc_mkt = f1.radio("시장", ["코스피", "코스닥", "합산"], horizontal=True, key="fmc_mkt")
+    fmc_from = int(f2.number_input("시작 연도", 2005, today.year, 2005, key="fmc_from"))
+    fmc_roll = f3.radio("롤링 창 (추적용)", list(FMC_ROLL), index=3, horizontal=True, key="fmc_roll",
+                        help="최근 N거래일 순매수 합계 ÷ 같은 기간 평균 시가총액. 연간 막대를 매일 갱신되는 선으로 본 것입니다.")
+    _fmc_names = ["코스피", "코스닥"] if fmc_mkt == "합산" else [fmc_mkt]
+    fmc_err = []
+    try:
+        with st.spinner("시가총액(금융투자협회 FreeSIS) 받는 중…"):
+            _mc_all = get_credit_deposit()
+    except Exception as e:
+        _mc_all = pd.DataFrame()
+        fmc_err.append(f"시가총액: {type(e).__name__}: {e}")
+    _frames = []
+    for _n in _fmc_names:
+        _code, _mcol = FMC_MARKETS[_n]
+        with st.spinner(f"{_n} 외국인 순매수 전체 이력(Daum) 받는 중… 처음 한 번만 오래 걸립니다"):
+            _fl, _fe = get_foreign_flow_history(_code)
+        if _fe:
+            fmc_err.append(f"{_n}: {_fe}")
+        if not _fl.empty and _mcol in _mc_all:
+            _frames.append(foreign_mcap_frame(_fl, _mc_all[_mcol]))
+    if len(_frames) != len(_fmc_names) or any(f.empty for f in _frames):
+        st.warning("외국인 순매수 또는 시가총액을 받지 못했습니다. 출처 사이트가 잠깐 연결을 끊는 경우가 있어, 잠시 후 새로고침하면 "
+                   "대부분 해결됩니다(실패는 캐시하지 않음). — " + " / ".join(fmc_err))
+    else:
+        fmc = _frames[0] if len(_frames) == 1 else _frames[0].join(_frames[1], how="inner", lsuffix="_a", rsuffix="_b") \
+            .pipe(lambda x: pd.DataFrame({"flow": x["flow_a"] + x["flow_b"], "mcap": x["mcap_a"] + x["mcap_b"]}))
+        yr = foreign_mcap_yearly(fmc)
+        yr = yr[(yr.index >= fmc_from) & ~(yr["부분"] & (yr.index != today.year) & (yr["거래일"] < 120))]
+        cur_y = int(yr.index.max())
+        cur = yr.loc[cur_y]
+        past = yr[(yr.index != cur_y) & ~yr["부분"]]
+        cur_partial = bool(cur["부분"])
+        _ylab = [f"{y % 100:02d}" + ("*" if (r["부분"]) else "") for y, r in yr.iterrows()]
+
+        # 가장 비슷한 해(비율 기준)와 순위
+        sim_y = int((past["비율"] - cur["비율"]).abs().idxmin()) if len(past) else None
+        # 올해 비율이 0 근처면 어느 해와도 '비슷'해 보이므로, ±1% 이상일 때만 닮은 해를 강조
+        sim_strong = bool(sim_y) and abs(cur["비율"]) >= 1 and abs(past.loc[sim_y, "비율"] - cur["비율"]) < 0.5
+        rank_ratio = int((yr["비율"] < cur["비율"]).sum() + 1)       # 1 = 가장 큰 순매도
+        rank_nom = int((yr["순매수"] < cur["순매수"]).sum() + 1)
+        sell = cur["순매수"] < 0
+
+        def _fmc_colors(col):
+            out = []
+            for y, r in yr.iterrows():
+                if y == cur_y or (sim_strong and y == sim_y):
+                    out.append("#d64541")
+                else:
+                    out.append("#2f6db5" if r[col] < 0 else "#c9c9c9")
+            return out
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric(f"{cur_y}년 외국인 순매수{' (YTD)' if cur_partial else ''}", f"{cur['순매수']:+,.1f}조",
+                  f"금액 기준 {'순매도' if sell else '순매수'} 규모 {rank_nom if sell else len(yr) - rank_nom + 1}위 / {len(yr)}년",
+                  delta_color="off")
+        m2.metric("시가총액 대비", f"{cur['비율']:+.2f}%",
+                  f"비율 기준 {'순매도' if cur['비율'] < 0 else '순매수'} 규모 "
+                  f"{rank_ratio if cur['비율'] < 0 else len(yr) - rank_ratio + 1}위 / {len(yr)}년", delta_color="off")
+        m3.metric(f"{cur_y}년 일평균 시가총액", f"{cur['평균시총']:,.0f}조",
+                  f"{sim_y}년의 {cur['평균시총'] / past.loc[sim_y, '평균시총']:.1f}배" if sim_y else None, delta_color="off")
+        if sim_y:
+            m4.metric("비율이 가장 비슷한 해", f"{sim_y}년", f"{past.loc[sim_y, '비율']:+.2f}% · 금액 {past.loc[sim_y, '순매수']:+,.1f}조",
+                      delta_color="off")
+        if cur_partial:
+            st.caption(f"* {cur_y}년은 {cur['끝날']:%m-%d}까지 {int(cur['거래일'])}거래일 기준(진행 중). "
+                       f"같은 속도로 1년을 채우면 약 {cur['비율'] * 250 / cur['거래일']:+.2f}%입니다.")
+
+        _title = (f"시장 크기로 나누면 {cur_y}년은 {sim_y}년과 비슷하다" if sim_strong
+                  else f"{cur_y}년 외국인 순매수는 시가총액의 {cur['비율']:+.2f}%")
+        st.markdown(f"##### {_title}")
+        gl, gr = st.columns(2)
+        for col, key, title, fmt_, unit in ((gl, "순매수", f"금액 — 연간 순매수 (조원)", "%{y:+,.1f}조", "조원"),
+                                            (gr, "비율", f"비율 — 연간 순매수 ÷ 그해 평균 시가총액 (%)", "%{y:+.2f}%", "%")):
+            fig = go.Figure(go.Bar(
+                x=_ylab, y=yr[key], marker_color=_fmc_colors(key),
+                text=[(f"{v:+.1f}" if key == "비율" else f"{v:+,.0f}") if (y == cur_y or (sim_strong and y == sim_y)) else ""
+                      for y, v in yr[key].items()],
+                textposition="outside", cliponaxis=False,
+                customdata=list(zip(yr.index, yr["순매수"], yr["평균시총"], yr["비율"])),
+                hovertemplate="%{customdata[0]}년<br>순매수 %{customdata[1]:+,.1f}조<br>평균 시총 %{customdata[2]:,.0f}조"
+                              "<br>비율 %{customdata[3]:+.2f}%<extra></extra>"))
+            fig.add_hline(y=0, line_color="#888", line_width=1)
+            apply_title_and_legend(fig, f"<b>{title}</b>", height=420)
+            fig.update_yaxes(ticksuffix="%" if key == "비율" else "", tickformat="+.1f" if key == "비율" else "+,")
+            fig.update_xaxes(type="category", tickangle=-45)
+            with col:
+                st.plotly_chart(fig, use_container_width=True, config={"scrollZoom": False}, key=f"fmc_bar_{key}")
+        st.caption(f"{fmc_mkt} · 빨강 = {cur_y}년" + (f"과 비율이 가장 비슷한 {sim_y}년" if sim_strong else "")
+                   + " · 파랑 = 순매도, 회색 = 순매수 · * = 1년을 다 채우지 못한 해. 금액 순위와 비율 순위가 다르면 '시장이 커져서 "
+                   "금액만 커 보이는' 착시가 있다는 뜻입니다.")
+
+        # 롤링 비율 — 매일 갱신되는 추적선
+        win = FMC_ROLL[fmc_roll]
+        roll = foreign_mcap_rolling(fmc, win)
+        roll = roll[roll.index >= pd.Timestamp(fmc_from, 1, 1)]
+        if not roll.empty:
+            now_v = float(roll.iloc[-1])
+            pctl = float((roll < now_v).mean() * 100)
+            figr = make_subplots(specs=[[{"secondary_y": True}]])
+            figr.add_trace(go.Scatter(x=roll.index, y=roll.values, name=f"최근 {fmc_roll} 순매수 ÷ 평균 시총",
+                                      line=dict(color=INV_COLORS["외국인"], width=1.8), fill="tozeroy",
+                                      fillcolor="rgba(230,57,70,0.10)",
+                                      hovertemplate="%{x|%Y-%m-%d}<br>%{y:+.2f}%<extra></extra>"), secondary_y=False)
+            if fmc_mkt != "합산":
+                _px = get_single_index_close(INV_MARKETS[fmc_mkt][1], roll.index.min().strftime("%Y-%m-%d"))
+                if len(_px):
+                    figr.add_trace(go.Scatter(x=_px.index, y=_px.values, name=f"{fmc_mkt} 지수(오른쪽)",
+                                              line=dict(color="#9aa0a6", width=1),
+                                              hovertemplate="%{x|%Y-%m-%d}<br>%{y:,.0f}<extra></extra>"), secondary_y=True)
+            figr.add_hline(y=0, line_color="#888", line_width=1)
+            figr.add_annotation(x=roll.index[-1], y=now_v, text=f"{now_v:+.2f}%", showarrow=False, xanchor="left",
+                                xshift=6, font=dict(color=INV_COLORS["외국인"], size=12))
+            apply_title_and_legend(figr, f"<b>최근 {fmc_roll}({win}거래일) 외국인 순매수 ÷ 같은 기간 평균 시가총액</b>", height=420)
+            figr.update_yaxes(title_text="시총 대비 (%)", ticksuffix="%", secondary_y=False)
+            figr.update_yaxes(title_text="지수", showgrid=False, secondary_y=True)
+            figr.update_layout(hovermode="x unified")
+            st.plotly_chart(figr, use_container_width=True, config={"scrollZoom": False}, key="fmc_roll_chart")
+            _lo_d = roll.idxmin()
+            st.caption(f"현재 {now_v:+.2f}%는 {fmc_from}년 이후 같은 창 값 중 하위 {pctl:.0f}% 지점입니다"
+                       f"(최저 {roll.min():+.2f}%, {_lo_d:%Y-%m-%d}). 0 아래로 깊을수록 시장 크기 대비 외국인 매도가 큰 구간입니다.")
+
+        with st.expander("연도별 표 · CSV"):
+            tbl = pd.DataFrame({
+                "연도": [f"{y}{' (부분)' if r['부분'] else ''}" for y, r in yr.iterrows()],
+                "외국인 순매수(조원)": yr["순매수"].values, "일평균 시가총액(조원)": yr["평균시총"].values,
+                "시총 대비(%)": yr["비율"].values,
+                "금액 순매도 순위": yr["순매수"].rank(method="min").astype(int).values,
+                "비율 순매도 순위": yr["비율"].rank(method="min").astype(int).values,
+                "거래일": yr["거래일"].astype(int).values,
+            })
+            st.dataframe(tbl.style.format({"외국인 순매수(조원)": "{:+,.1f}", "일평균 시가총액(조원)": "{:,.0f}",
+                                           "시총 대비(%)": "{:+.2f}"}), use_container_width=True, hide_index=True)
+            st.download_button("CSV 저장", tbl.to_csv(index=False).encode("utf-8-sig"),
+                               file_name=f"외국인순매수_시총대비_{fmc_mkt}.csv", mime="text/csv", key="fmc_csv")
+        st.caption(f"출처: 외국인 순매수 = 2016-05-13 이후 Daum 금융(등록 외국인), 그 이전은 네이버 증권 일별 자료를 받아 둔 CSV(둘 다 "
+                   f"한국거래소 집계 — 두 곳의 '외국인' 범위가 조금 달라 겹치는 해로 비교하면 연간 비율 차이 0.02%p 이내) · 시가총액 = "
+                   f"금융투자협회 FreeSIS 유가증권·코스닥시장 동향 · 6시간 캐시 · 자료 "
+                   f"{fmc.index.min():%Y-%m-%d} ~ {fmc.index.max():%Y-%m-%d}"
+                   + (f" · ⚠ {' / '.join(fmc_err)}" if fmc_err else ""))
 
 
 # ==========================================
